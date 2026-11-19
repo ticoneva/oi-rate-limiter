@@ -196,13 +196,34 @@ check("bad window rejected with hint", out.startswith("Error:") and "banana" in 
 out = run(t.get_top_model_users(time_window="5x", __user__=admin()))
 check("bad unit rejected", out.startswith("Error:"), out)
 
-print("== 10. Empty ledger ==")
+print("== 10. Empty ledger and three-way empty diagnosis ==")
 t = make_tool()
 out = run(t.get_top_model_users(__user__=admin()))
-check("empty ledger message", "No credit usage recorded" in out, out)
+check("empty ledger message", "No credit ledger found" in out, out)
 add_record(t, "glm-5.3", "u1", 1, 0, 1, 5, age_secs=3 * 3600)
 out = run(t.get_top_model_users(time_window="1h", __user__=admin()))
-check("stale records outside window count as empty", "No credit usage recorded" in out, out)
+check(
+    "stale records outside window suggest a longer window",
+    "none within the last 1h" in out and "try a longer time_window" in out,
+    out,
+)
+out = run(t.get_top_model_users(model_prefix="nonexistent-ns", __user__=admin()))
+check(
+    "unknown namespace suggests dropping the prefix",
+    "No credit ledger found under namespace 'nonexistent-ns'" in out
+    and "leaving model_prefix empty" in out,
+    out,
+)
+# keys exist but no parseable members
+t = make_tool()
+r = t._get_redis()
+r.zadd("oi-rate-limiter:glm-5.3:u1:credits", {"garbage": time.time()})
+out = run(t.get_top_model_users(__user__=admin()))
+check(
+    "unparseable records diagnosed separately",
+    "Matched 1 ledger key(s)" in out and "no parseable" in out.replace("none held parseable", "no parseable"),
+    out,
+)
 
 print("== 11. Name resolution via Open WebUI (mocked Users) ==")
 

@@ -2,7 +2,7 @@
 title: Top Model Users Tool
 author: Vinci Chow
 author_url: https://github.com/ticoneva
-version: 0.3.0
+version: 0.3.1
 license: MIT
 
 Admin-only leaderboard built on the same Redis ledger the rate limiter
@@ -190,32 +190,53 @@ class Tools:
         )
 
         totals = {}
+        keys_seen = 0
+        users_with_records = set()
         try:
             for key in r.scan_iter(match=pattern):
                 user_id = key[: -len(":credits")].rsplit(":", 1)[-1]
                 if not user_id:
                     continue
+                keys_seen += 1
                 charged = 0.0
                 seen = False
                 for member, score in r.zrange(key, 0, -1, withscores=True):
+                    amount = self._member_charged(member)
+                    if amount is None:
+                        continue
+                    users_with_records.add(user_id)
                     # Score and the member's ts segment agree by
                     # construction; either bounds the window. Prefer the
                     # score (no per-member string parse for old records).
                     if score > now - window_seconds:
-                        amount = self._member_charged(member)
-                        if amount is not None:
-                            charged += amount
-                            seen = True
+                        charged += amount
+                        seen = True
                 if seen:
                     totals[user_id] = totals.get(user_id, 0.0) + charged
         except Exception as e:
             return f"Error querying Redis: {e}"
 
+        # Distinguish the three empty outcomes so the admin can tell a
+        # wrong namespace from a too-short window from a corrupt ledger,
+        # instead of one opaque "nothing found".
         if not totals:
-            scope = f"namespace '{model_prefix}'" if model_prefix else "all namespaces"
+            where = f" under namespace '{model_prefix}'" if model_prefix else ""
+            if keys_seen == 0:
+                hint = (
+                    " — try leaving model_prefix empty to rank all namespaces"
+                    if model_prefix
+                    else ""
+                )
+                return f"No credit ledger found{where}{hint}."
+            if users_with_records:
+                return (
+                    f"Credit records exist for {len(users_with_records)} user(s)"
+                    f"{where}, but none within the last {time_window} — "
+                    "try a longer time_window."
+                )
             return (
-                f"No credit usage recorded in {scope} "
-                f"in the last {time_window}."
+                f"Matched {keys_seen} ledger key(s){where}, but none held "
+                "parseable credit records."
             )
 
         ranked = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:top_n]
