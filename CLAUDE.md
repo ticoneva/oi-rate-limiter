@@ -12,10 +12,11 @@ what an agent needs operationally and the traps that cost debugging time.
 ```bash
 python3 test-rate-limiter.py        # filter suite
 python3 test-credit-admin-tool.py   # admin tool suite
+python3 test-top-users-tool.py      # top-users leaderboard suite
 ```
 
 Plain scripts, no framework — `check(name, cond)` counters, exit 1 on any
-failure. Both must pass before committing. Tests exec the source files via
+failure. All must pass before committing. Tests exec the source files via
 `importlib` and run against `fakeredis`; Open WebUI's user repository is
 mocked (both sync v0.8-style and async v0.9+ APIs).
 

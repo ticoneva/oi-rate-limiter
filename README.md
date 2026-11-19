@@ -366,6 +366,32 @@ repository of v0.8.x and the async one of v0.9+ — and any backend lookup
 failure is returned as an error message rather than silently querying Redis
 with an unresolved name.
 
+## Top-users tool
+
+`top-users-tool.py` is a second companion tool, also admin-only: a
+leaderboard over the same credit ledger. It ranks users by **credits
+charged** in a look-back window rather than request counts (request-count
+keys were removed in filter v1.0.0, and credits are the budget that
+matters anyway).
+
+**`get_top_model_users(model_prefix="", top_n=10, time_window="1h")`** —
+ranks users by total charged credits. `model_prefix` matches namespaces
+(model ID or `rate_limiter_id`) as a prefix, so a partial model ID covers
+all its variants and an empty value ranks across all namespaces, with one
+user's namespaces aggregated into a single total. `time_window` takes
+`30s` / `5m` / `2h` / `2d` / `1w`-style values. User names are resolved
+via the same sync/async-agnostic lookup as the admin tool, degrading to
+raw IDs when lookup fails. Fractional charges and the admin tool's manual
+adjustments are both included in the totals.
+
+Point its `redis_url` at the filter's `redis_url`, and deploy via
+Workspace → Tools like the admin tool. Like the admin tool, all failures
+return as error strings, never exceptions.
+
+> v0.3.0 is a rewrite for the credit-era Redis layout: v0.2.0 read the
+> pre-v1.0.0 request-count keys, which no longer exist, so it silently
+> returned empty or nonsense on current deployments.
+
 ## Testing
 
 `test-rate-limiter.py` runs the filter against `fakeredis` with all three
@@ -376,6 +402,7 @@ shared-state multi-instance scenarios:
 pip install --user fakeredis pydantic
 python3 test-rate-limiter.py
 python3 test-credit-admin-tool.py
+python3 test-top-users-tool.py
 ```
 
 ## License
