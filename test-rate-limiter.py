@@ -1551,6 +1551,131 @@ check(
     (limited, used, label),
 )
 
+print("== 36. Per-user credit limit overrides (CSV textbox) ==")
+schema = mod_Filter_Valves_schema()
+uco = schema["properties"].get("user_credit_overrides", {})
+check(
+    "user_credit_overrides is a plain string with empty default (renders as textarea)",
+    uco.get("type") == "string" and uco.get("default") == "" and "input" not in uco,
+    uco,
+)
+
+f = make_filter(
+    credits_per_session=2000,
+    sliding_window_credits=10000,
+    credits_per_minute=None,
+    user_credit_overrides="\n".join([
+        "# comment line",
+        "",
+        "u-id-1, 12000, 60000",
+        "Alice@Example.com,,50000",
+        "bob, , , 250",
+        "carol@example.com, 500",
+        "\"Doe, Jane\", unlimited, none",
+        "bad-num, abc, -5, 100",
+    ]),
+)
+check(
+    "id match overrides session and week, keeps minute default",
+    f._effective_credit_limits({"id": "u-id-1", "email": "x@y.z", "name": "Other"})
+    == (None, 12000, 60000),
+)
+check(
+    "email match is case-insensitive and ,, skips session",
+    f._effective_credit_limits({"id": "u2", "email": "alice@example.com", "name": "Alice"})
+    == (None, 2000, 50000),
+)
+check(
+    "name match is case-insensitive and , , , sets minute only",
+    f._effective_credit_limits({"id": "u3", "email": "b@y.z", "name": "Bob"})
+    == (250, 2000, 10000),
+)
+check(
+    "2-column line overrides session only",
+    f._effective_credit_limits({"id": "u4", "email": "carol@example.com"})
+    == (None, 500, 10000),
+)
+jane = {"id": "u5", "email": "jane@y.z", "name": "Doe, Jane"}
+check(
+    "quoted CSV name + unlimited/none disables windows",
+    f._effective_credit_limits(jane) == (None, None, None)
+    and not f._credit_limits_configured(jane),
+)
+check(
+    "invalid numeric cells ignored gracefully",
+    f._effective_credit_limits({"id": "bad-num"}) == (100, 2000, 10000),
+)
+check(
+    "unmatched user gets global defaults",
+    f._effective_credit_limits({"id": "u99", "email": "nobody@y.z"}) == (None, 2000, 10000),
+)
+
+# Cache updates when valve text changes
+f.valves.user_credit_overrides = "u99, 777"
+check(
+    "override cache refreshes on valve change",
+    f._effective_credit_limits({"id": "u99"}) == (None, 777, 10000),
+)
+
+# Global limits None, single user enabled via override
+f_global_off = make_filter(
+    credits_per_session=None,
+    sliding_window_credits=None,
+    credits_per_minute=None,
+    user_credit_overrides="u-limited, 50, 100",
+)
+check(
+    "global None: unmatched user has no limits, overridden user is configured",
+    not f_global_off._credit_limits_configured({"id": "u-free"})
+    and f_global_off._credit_limits_configured({"id": "u-limited"}),
+)
+
+# End-to-end inlet enforcement, error message, status display, and max_tokens cap
+f = make_filter(
+    credits_per_session=100,
+    sliding_window_credits=1000,
+    show_usage_status=True,
+    cap_max_tokens_to_budget=True,
+    chars_per_token=1.0,
+    user_credit_overrides="vip@y.z, 500, 5000\ncapped@y.z, 20",
+)
+r = f._get_redis()
+ts = time.time()
+r.zadd("oi-rate-limiter:glm-5.3:u-vip:credits", {f"{ts}:x:0:0:0:150": ts})
+r.zadd("oi-rate-limiter:glm-5.3:u-capped:credits", {f"{ts}:x:0:0:0:25": ts})
+
+vip_user = {"id": "u-vip", "role": "user", "email": "vip@y.z"}
+capped_user = {"id": "u-capped", "role": "user", "email": "capped@y.z"}
+
+emitter = TestEventEmitter()
+body_vip = run_inlet(
+    f,
+    {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 9999},
+    u=vip_user,
+    emitter=emitter,
+)
+check(
+    "VIP user admitted above default 100 limit",
+    body_vip.get("max_tokens") == 348,  # 500 - 150 used - 2 hold = 348
+    body_vip.get("max_tokens"),
+)
+status_msgs = [e["data"]["description"] for e in emitter.events if e.get("type") == "status"]
+check(
+    "status line reflects overridden limits",
+    bool(status_msgs) and "/500 session" in status_msgs[0] and "/5000 week" in status_msgs[0],
+    status_msgs,
+)
+
+try:
+    run_inlet(f, {"messages": [{"role": "user", "content": "hi"}]}, u=capped_user)
+    check("capped user blocked at overridden 20 limit", False, "no exception")
+except Exception as e:
+    check(
+        "capped user error quotes overridden 20 limit",
+        "of 20 credits" in str(e),
+        str(e),
+    )
+
 print()
 print(f"RESULTS: {PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

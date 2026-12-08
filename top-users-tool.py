@@ -2,15 +2,18 @@
 title: Top Model Users Tool
 author: Vinci Chow
 author_url: https://github.com/ticoneva
-version: 0.3.1
+version: 0.4.0
 license: MIT
 
-Admin-only leaderboard built on the same Redis ledger the rate limiter
-filter writes (oi-rate-limiter:{namespace}:{user}:credits). Ranks users by
-credits charged within a time window instead of request counts: the
-filter's request-count keys were removed in v1.0.0 when budgets moved to
-fractional credits, so "top user" now means "most credits spent". Point
-redis_url at the filter's redis_url and the two see the same data.
+Admin-only leaderboard and live concurrency monitor built on the same Redis
+ledger the rate limiter filter writes
+(oi-rate-limiter:{namespace}:{user}:credits, :inflight, :holds).
+- get_top_model_users: ranks users by credits charged within a look-back window.
+- get_inflight_users: ranks users by live in-flight requests right now, with
+  per-namespace counts, web vs API split, idle age, and pending credit holds.
+
+Point redis_url (and in_flight_ttl_minutes / hold_ttl_minutes) at the filter's
+valves and the two see the same data.
 
 v0.3.0 is a rewrite for the credit-era key layout: the pre-v1.0.0 key had
 no suffix and the user id as its last segment; every key now ends in
@@ -24,7 +27,8 @@ resolution (Open WebUI made the user repository async in v0.9.0).
 
 import inspect
 import re
-from typing import Optional
+import time
+from typing import Optional, Tuple
 from pydantic import BaseModel, Field
 
 # Resolve user ids to display names when running inside Open WebUI.
@@ -42,6 +46,21 @@ class Tools:
         redis_url: str = Field(
             default="redis://redis-valkey:6379/0",
             description="Redis URL — must match the rate limiter filter's redis_url.",
+        )
+        in_flight_ttl_minutes: int = Field(
+            default=5,
+            description=(
+                "Silence window (minutes) after which an in-flight slot is "
+                "considered stale — must match the rate limiter filter's "
+                "in_flight_ttl_minutes valve."
+            ),
+        )
+        hold_ttl_minutes: int = Field(
+            default=15,
+            description=(
+                "Lifespan (minutes) of a pending credit hold — must match the "
+                "rate limiter filter's hold_ttl_minutes valve."
+            ),
         )
 
     def __init__(self):
@@ -129,6 +148,51 @@ class Tools:
         if abs(amount - round(amount)) < 1e-9:
             return f"{round(amount):d}"
         return f"{amount:.2f}"
+
+    @staticmethod
+    def _parse_key_ns_user(key: str, suffix: str) -> Optional[Tuple[str, str]]:
+        """Extract (namespace, user_id) from 'oi-rate-limiter:{ns}:{user}{suffix}'.
+        Namespace may itself contain ':' (rate_limiter_id is free text), so we
+        strip the fixed prefix/suffix and split once from the right."""
+        prefix = "oi-rate-limiter:"
+        if not (key.startswith(prefix) and key.endswith(suffix)):
+            return None
+        body = key[len(prefix) : -len(suffix)]
+        if ":" not in body:
+            return None
+        ns, user_id = body.rsplit(":", 1)
+        if not ns or not user_id:
+            return None
+        return ns, user_id
+
+    @staticmethod
+    def _is_api_member(member: str) -> bool:
+        """Web UI slots are '{chat_id}:{message_id}'; bare API turns are
+        'api:{turn_id}' (or legacy colon-less UUIDs)."""
+        return member.startswith("api:") or ":" not in member
+
+    @staticmethod
+    def _hold_amount(member: str) -> Optional[float]:
+        """Parse '{ts}:{uuid}:{amount}' from a :holds zset."""
+        parts = member.split(":")
+        if len(parts) != 3:
+            return None
+        try:
+            return float(parts[2])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _fmt_age(seconds: float) -> str:
+        """Compact human duration for idle-since age (e.g. '3s', '1m 40s')."""
+        secs = max(0, int(round(seconds)))
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem = divmod(secs, 60)
+        if mins < 60:
+            return f"{mins}m {rem:02d}s" if rem else f"{mins}m"
+        hours, mins = divmod(mins, 60)
+        return f"{hours}h {mins:02d}m" if mins else f"{hours}h"
 
     @staticmethod
     def _require_admin(__user__: Optional[dict]) -> Optional[str]:
@@ -249,5 +313,183 @@ class Tools:
             username = await self._name_for(user_id)
             display = user_id if username == user_id else f"{username} ({user_id})"
             lines.append(f"{i + 1}. {display} — {self._fmt(charged)} credits")
+
+        return "\n".join(lines)
+
+    async def get_inflight_users(
+        self,
+        model_prefix: str = "",
+        top_n: int = 10,
+        __user__: Optional[dict] = None,
+    ) -> str:
+        """
+        Show users who currently have requests in flight (actively streaming
+        or awaiting completion) under the rate limiter, ranked by live slot
+        count. Includes per-namespace breakdown, web UI vs API split, idle
+        age since admission or last stream heartbeat, and pending credit holds.
+        Admin-only.
+
+        :param model_prefix: Rate limiter namespace (model ID or rate_limiter_id) prefix to filter by. Leave empty to inspect all namespaces.
+        :param top_n: Maximum number of users to show. Defaults to 10.
+        :return: Formatted snapshot of users with active in-flight requests.
+        """
+        denied = self._require_admin(__user__)
+        if denied:
+            return denied
+
+        try:
+            top_n = int(top_n)
+        except (TypeError, ValueError):
+            return "Error: top_n must be an integer."
+        if top_n <= 0:
+            return "Error: top_n must be positive."
+
+        if self.valves.in_flight_ttl_minutes <= 0:
+            return "Error: in_flight_ttl_minutes must be positive."
+        if self.valves.hold_ttl_minutes <= 0:
+            return "Error: hold_ttl_minutes must be positive."
+
+        now = time.time()
+        inflight_cutoff = now - self.valves.in_flight_ttl_minutes * 60
+        hold_cutoff = now - self.valves.hold_ttl_minutes * 60
+
+        try:
+            r = self._get_redis()
+        except Exception as e:
+            return f"Error connecting to Redis: {e}"
+
+        pattern = (
+            f"oi-rate-limiter:{model_prefix}*:inflight"
+            if model_prefix
+            else "oi-rate-limiter:*:inflight"
+        )
+
+        # Per-user aggregation across matching namespaces.
+        users: dict = {}
+        keys_seen = 0
+        stale_slots = 0
+        total_active = 0
+
+        try:
+            for key in r.scan_iter(match=pattern):
+                parsed = self._parse_key_ns_user(key, ":inflight")
+                if parsed is None:
+                    continue
+                ns, user_id = parsed
+                keys_seen += 1
+
+                members = r.zrange(key, 0, -1, withscores=True)
+                live_members = []
+                for member, score in members:
+                    if score > inflight_cutoff:
+                        live_members.append((member, score))
+                    else:
+                        stale_slots += 1
+
+                if not live_members:
+                    continue
+
+                entry = users.get(user_id)
+                if entry is None:
+                    entry = {
+                        "total": 0,
+                        "web": 0,
+                        "api": 0,
+                        "namespaces": {},
+                        "holds": 0.0,
+                        "min_age": None,
+                        "max_age": None,
+                    }
+                    users[user_id] = entry
+
+                for member, score in live_members:
+                    entry["total"] += 1
+                    total_active += 1
+                    if self._is_api_member(member):
+                        entry["api"] += 1
+                    else:
+                        entry["web"] += 1
+                    age = max(0.0, now - score)
+                    entry["min_age"] = (
+                        age if entry["min_age"] is None else min(entry["min_age"], age)
+                    )
+                    entry["max_age"] = (
+                        age if entry["max_age"] is None else max(entry["max_age"], age)
+                    )
+
+                entry["namespaces"][ns] = entry["namespaces"].get(ns, 0) + len(
+                    live_members
+                )
+
+                holds_key = f"oi-rate-limiter:{ns}:{user_id}:holds"
+                for h_member in r.zrangebyscore(holds_key, hold_cutoff, "+inf"):
+                    amount = self._hold_amount(h_member)
+                    if amount is not None:
+                        entry["holds"] += amount
+        except Exception as e:
+            return f"Error querying Redis: {e}"
+
+        if not users:
+            where = f" under namespace '{model_prefix}'" if model_prefix else ""
+            if stale_slots:
+                return (
+                    f"No live requests currently in flight{where} "
+                    f"({stale_slots} stale slot(s) silent >"
+                    f"{self.valves.in_flight_ttl_minutes}m awaiting expiry)."
+                )
+            if model_prefix and keys_seen == 0:
+                return (
+                    f"No requests currently in flight{where} "
+                    "— try leaving model_prefix empty to check all namespaces."
+                )
+            return f"No requests currently in flight{where}."
+
+        ranked = sorted(
+            users.items(),
+            key=lambda kv: (
+                -kv[1]["total"],
+                -kv[1]["holds"],
+                kv[1]["min_age"] if kv[1]["min_age"] is not None else 0.0,
+                kv[0],
+            ),
+        )[:top_n]
+
+        scope = model_prefix if model_prefix else "ALL"
+        header = (
+            f"In-flight requests ({scope}) — {total_active} active across "
+            f"{len(users)} user(s)"
+        )
+        if len(users) > len(ranked):
+            header += f" (showing top {len(ranked)})"
+        lines = [f"{header}:"]
+
+        for i, (user_id, info) in enumerate(ranked):
+            username = await self._name_for(user_id)
+            display = user_id if username == user_id else f"{username} ({user_id})"
+            ns_parts = ", ".join(
+                f"{ns}: {cnt}"
+                for ns, cnt in sorted(
+                    info["namespaces"].items(), key=lambda x: (-x[1], x[0])
+                )
+            )
+            min_age = self._fmt_age(info["min_age"] or 0.0)
+            max_age = self._fmt_age(info["max_age"] or 0.0)
+            age_str = min_age if min_age == max_age else f"{min_age}–{max_age}"
+            holds_str = (
+                f" | holds: {self._fmt(info['holds'])} credits"
+                if info["holds"] > 0
+                else ""
+            )
+            lines.append(
+                f"{i + 1}. {display} — {info['total']} in flight "
+                f"({info['web']} web, {info['api']} api) "
+                f"[{ns_parts}]{holds_str} | last seen {age_str} ago"
+            )
+
+        if stale_slots:
+            lines.append(
+                f"({stale_slots} stale slot(s) silent >"
+                f"{self.valves.in_flight_ttl_minutes}m excluded)"
+            )
 
         return "\n".join(lines)

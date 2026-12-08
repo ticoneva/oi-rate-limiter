@@ -240,6 +240,7 @@ the same field).
 | `session_window_minutes` | 300 | Session credit window duration in minutes |
 | `sliding_window_credits` | 10000 | Credit budget per credit window — z.ai Lite weekly allowance |
 | `credit_window_minutes` | 10080 | Credit sliding window duration in minutes (7 days) |
+| `user_credit_overrides` | (empty) | Per-user CSV overrides, one line per user: `user, session, week, minute` (`user` = ID, email, or name; blank field keeps default, e.g. `alice@example.com,,60000`; `none`/`unlimited` disables a window; `#` comments allowed) |
 | `window_mode` | fixed-anchor | Weekly-window semantics: `fixed-anchor` (budget resets fully every 7 days, period anchored to the user's first request — z.ai/OpenAI subscription style) or `sliding` (budget counts credits spent in the trailing 7 days) |
 | `input_weight` | 0.00069 | Credit cost of one uncached prefill token (z.ai GLM-5.3 input multiplier ÷ 10,000) |
 | `cached_input_weight` | 0.00017 | Credit cost of one cache-hit prefill token (z.ai GLM-5.3 cached multiplier ÷ 10,000) |
@@ -374,19 +375,26 @@ charged** in a look-back window rather than request counts (request-count
 keys were removed in filter v1.0.0, and credits are the budget that
 matters anyway).
 
-**`get_top_model_users(model_prefix="", top_n=10, time_window="1h")`** —
-ranks users by total charged credits. `model_prefix` matches namespaces
-(model ID or `rate_limiter_id`) as a prefix, so a partial model ID covers
-all its variants and an empty value ranks across all namespaces, with one
-user's namespaces aggregated into a single total. `time_window` takes
-`30s` / `5m` / `2h` / `2d` / `1w`-style values. User names are resolved
-via the same sync/async-agnostic lookup as the admin tool, degrading to
-raw IDs when lookup fails. Fractional charges and the admin tool's manual
-adjustments are both included in the totals.
+- **`get_top_model_users(model_prefix="", top_n=10, time_window="1h")`** —
+  ranks users by total charged credits. `model_prefix` matches namespaces
+  (model ID or `rate_limiter_id`) as a prefix, so a partial model ID covers
+  all its variants and an empty value ranks across all namespaces, with one
+  user's namespaces aggregated into a single total. `time_window` takes
+  `30s` / `5m` / `2h` / `2d` / `1w`-style values. User names are resolved
+  via the same sync/async-agnostic lookup as the admin tool, degrading to
+  raw IDs when lookup fails. Fractional charges and the admin tool's manual
+  adjustments are both included in the totals.
+- **`get_inflight_users(model_prefix="", top_n=10)`** —
+  ranks users by **live in-flight requests** right now (reading the filter's
+  `:inflight` and `:holds` sorted sets). Shows each user's total active
+  slots, web UI vs API split, per-namespace counts, pending credit holds,
+  and idle age since admission or last 60s stream heartbeat, filtering out
+  stale slots/holds past `in_flight_ttl_minutes` / `hold_ttl_minutes`.
 
-Point its `redis_url` at the filter's `redis_url`, and deploy via
-Workspace → Tools like the admin tool. Like the admin tool, all failures
-return as error strings, never exceptions.
+Point its `redis_url`, `in_flight_ttl_minutes`, and `hold_ttl_minutes` at
+the filter's valves of the same names, and deploy via Workspace → Tools
+like the admin tool. Like the admin tool, all failures return as error
+strings, never exceptions.
 
 > v0.3.0 is a rewrite for the credit-era Redis layout: v0.2.0 read the
 > pre-v1.0.0 request-count keys, which no longer exist, so it silently

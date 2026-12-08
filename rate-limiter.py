@@ -3,12 +3,15 @@ title: Rate and Credit Limit Filter
 author: Vinci Chow
 author_url: https://github.com/ticoneva
 funding_url: https://github.com/open-webui
-version: 1.4.1
+version: 1.5.0
 license: MIT
 """
 
 import asyncio
+import csv
+import io
 import json
+import math
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -24,6 +27,9 @@ class StatusUnit(str, Enum):
     CREDITS_2DP = "credits"
     MILLI_CREDITS = "milli-credits"
     RAW = "raw"
+
+
+_UNSET = object()
 
 
 class Filter:
@@ -78,6 +84,18 @@ class Filter:
         credit_window_minutes: int = Field(
             default=10080,
             description="Duration of the credit sliding window in minutes.",
+        )
+        user_credit_overrides: str = Field(
+            default="",
+            description=(
+                "Per-user credit limit overrides, one CSV line per user: "
+                "'user, session, week, minute' (user = ID, email, or name). "
+                "Leave a field blank to keep the default valve (e.g. "
+                "'alice@example.com,,60000' overrides weekly only; "
+                "'bob,12000' overrides session only). Use 'none' or "
+                "'unlimited' to disable a window for that user. Lines "
+                "starting with # are comments."
+            ),
         )
         window_mode: str = Field(
             default="fixed-anchor",
@@ -292,6 +310,8 @@ class Filter:
         # Per-instance in-flight refresh throttle: (user_id, member) ->
         # last refresh ts, so the stream hook's Redis write is once a minute.
         self._inflight_refresh: dict = {}
+        # Cached parsed user_credit_overrides: (raw_text, exact_map, lower_map).
+        self._overrides_cache: Optional[Tuple[str, dict, dict]] = None
 
     def _get_redis(self) -> "redis.Redis":
         if self._redis is None:
@@ -469,43 +489,128 @@ class Filter:
                 r.zrem(key, oldest[0])
         self._inflight_refresh.pop((user_id, member), None)
 
-    def _credit_limits_configured(self) -> bool:
-        return any(
-            v is not None
-            for v in (
-                self.valves.credits_per_minute,
-                self.valves.credits_per_session,
-                self.valves.sliding_window_credits,
+    @staticmethod
+    def _parse_override_cell(raw: str):
+        """Parse one CSV limit cell: empty -> _UNSET (inherit default),
+        none/unlimited/off -> None (disable window), number >= 0 -> numeric limit."""
+        text = raw.strip()
+        if not text:
+            return _UNSET
+        if text.lower() in ("none", "unlimited", "off"):
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            print(f"rate-limiter: ignoring invalid credit override value {raw!r}")
+            return _UNSET
+        if math.isnan(num) or math.isinf(num) or num < 0:
+            print(f"rate-limiter: ignoring invalid credit override value {raw!r}")
+            return _UNSET
+        return int(num) if num == int(num) else num
+
+    def _parse_user_credit_overrides(self) -> Tuple[dict, dict]:
+        """Parse `valves.user_credit_overrides` CSV lines into (exact_map, lower_map)
+        mapping user identifier -> (session, week, minute) overrides."""
+        raw = self.valves.user_credit_overrides or ""
+        if self._overrides_cache is not None and self._overrides_cache[0] == raw:
+            return self._overrides_cache[1], self._overrides_cache[2]
+
+        exact_map: dict = {}
+        lower_map: dict = {}
+        for lineno, line in enumerate(raw.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            try:
+                row = next(csv.reader(io.StringIO(stripped)))
+            except csv.Error as e:
+                print(f"rate-limiter: skipping malformed override line {lineno}: {e}")
+                continue
+            if not row:
+                continue
+            user_key = row[0].strip()
+            if not user_key:
+                continue
+            parsed = tuple(
+                self._parse_override_cell(row[i]) if i < len(row) else _UNSET
+                for i in (1, 2, 3)
             )
+            prev = exact_map.get(user_key, (_UNSET, _UNSET, _UNSET))
+            merged = tuple(
+                new if new is not _UNSET else old for new, old in zip(parsed, prev)
+            )
+            exact_map[user_key] = merged
+            lower_map[user_key.lower()] = merged
+
+        self._overrides_cache = (raw, exact_map, lower_map)
+        return exact_map, lower_map
+
+    def _effective_credit_limits(
+        self, user: Optional[dict] = None
+    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Return (minute, session, week) credit limits for `user`, applying any
+        matching line in `valves.user_credit_overrides` over the global valves."""
+        minute = self.valves.credits_per_minute
+        session = self.valves.credits_per_session
+        week = self.valves.sliding_window_credits
+        if not (self.valves.user_credit_overrides or "").strip() or not user:
+            return minute, session, week
+
+        exact_map, lower_map = self._parse_user_credit_overrides()
+        override = None
+        uid = str(user.get("id") or "").strip()
+        if uid and uid in exact_map:
+            override = exact_map[uid]
+        if override is None:
+            email = str(user.get("email") or "").strip().lower()
+            if email and email in lower_map:
+                override = lower_map[email]
+        if override is None:
+            name = str(user.get("name") or "").strip().lower()
+            if name and name in lower_map:
+                override = lower_map[name]
+        if override is None:
+            return minute, session, week
+
+        ov_session, ov_week, ov_minute = override
+        return (
+            minute if ov_minute is _UNSET else ov_minute,
+            session if ov_session is _UNSET else ov_session,
+            week if ov_week is _UNSET else ov_week,
         )
 
-    def _credit_windows(self) -> list:
+    def _credit_limits_configured(self, user: Optional[dict] = None) -> bool:
+        return any(v is not None for v in self._effective_credit_limits(user))
+
+    def _credit_windows(self, user: Optional[dict] = None) -> list:
         """Active (label, limit, window_seconds) triples, ascending window
         length. The label names the window in user-facing messages."""
+        minute_limit, session_limit, week_limit = self._effective_credit_limits(user)
         return [
             (label, limit, secs)
             for label, limit, secs in (
-                ("per-minute", self.valves.credits_per_minute, 60),
+                ("per-minute", minute_limit, 60),
                 (
                     "5-hour session",
-                    self.valves.credits_per_session,
+                    session_limit,
                     self.valves.session_window_minutes * 60,
                 ),
                 (
                     "weekly",
-                    self.valves.sliding_window_credits,
+                    week_limit,
                     self.valves.credit_window_minutes * 60,
                 ),
             )
             if limit is not None
         ]
 
-    def _credit_retention_secs(self) -> int:
+    def _credit_retention_secs(self, user: Optional[dict] = None) -> int:
         """Records are kept at least as long as the longest active window."""
+        minute_limit, session_limit, _week_limit = self._effective_credit_limits(user)
         retention = self.valves.credit_window_minutes * 60
-        if self.valves.credits_per_minute is not None:
+        if minute_limit is not None:
             retention = max(retention, 60)
-        if self.valves.credits_per_session is not None:
+        if session_limit is not None:
             retention = max(retention, self.valves.session_window_minutes * 60)
         return retention
 
@@ -736,7 +841,7 @@ class Filter:
         return max(1, int(min(candidates))) if candidates else 1
 
     def credit_limited(
-        self, user_id: str, model_id: str
+        self, user_id: str, model_id: str, user: Optional[dict] = None
     ) -> Tuple[bool, Optional[int], int, Optional[int], Optional[str]]:
         """Returns (limited, wait_seconds, used, limit, window_label) where
         (used, limit, label) describe the window closest to its limit, even
@@ -750,9 +855,10 @@ class Filter:
 
         self._prune_key(key, now, window_secs)
 
+        effective_user = user if user is not None else {"id": user_id}
         best_used, best_limit, best_label = 0, None, None
         best_ratio = -1.0
-        for label, limit, win_secs in self._credit_windows():
+        for label, limit, win_secs in self._credit_windows(effective_user):
             used, earliest = self._used_with_holds(user_id, model_id, now, win_secs)
             if used >= limit:
                 wait = self._recovery_wait(user_id, model_id, now, win_secs, limit)
@@ -763,11 +869,14 @@ class Filter:
 
         return False, None, best_used, best_limit, best_label
 
-    def _remaining_credits(self, user_id: str, model_id: str) -> Optional[int]:
+    def _remaining_credits(
+        self, user_id: str, model_id: str, user: Optional[dict] = None
+    ) -> Optional[int]:
         now = time.time()
 
+        effective_user = user if user is not None else {"id": user_id}
         remaining = None
-        for _label, limit, win_secs in self._credit_windows():
+        for _label, limit, win_secs in self._credit_windows(effective_user):
             used, _ = self._used_with_holds(user_id, model_id, now, win_secs)
             room = limit - used
             if remaining is None or room < remaining:
@@ -822,6 +931,7 @@ class Filter:
         input_tokens: int,
         cached_tokens: int,
         output_tokens: int,
+        user: Optional[dict] = None,
     ) -> str:
         namespace = self._get_namespace(model_id)
         key = self._credit_key(namespace, user_id)
@@ -850,7 +960,12 @@ class Filter:
         r = self._get_redis()
         with r.pipeline() as pipe:
             pipe.zadd(key, {member: score})
-            pipe.expire(key, self._credit_retention_secs())
+            pipe.expire(
+                key,
+                self._credit_retention_secs(
+                    user if user is not None else {"id": user_id}
+                ),
+            )
             pipe.execute()
         self._release_hold(user_id, model_id)
         # The record's member, so callers that later learn exact usage can
@@ -904,8 +1019,14 @@ class Filter:
         divisor = self.valves.chars_per_token or 3.0
         return int(chars / divisor)
 
-    def _cap_max_tokens(self, body: dict, user_id: str, model_id: str):
-        remaining = self._remaining_credits(user_id, model_id)
+    def _cap_max_tokens(
+        self,
+        body: dict,
+        user_id: str,
+        model_id: str,
+        user: Optional[dict] = None,
+    ):
+        remaining = self._remaining_credits(user_id, model_id, user=user)
         if remaining is None or self.valves.output_weight <= 0:
             return
         allowed = max(1, int(remaining / self.valves.output_weight))
@@ -964,6 +1085,7 @@ class Filter:
         model_id: str,
         extra_credits: float = 0,
         unit: Optional["StatusUnit"] = None,
+        user: Optional[dict] = None,
     ) -> str:
         if unit is None:
             # The valve is a plain string (dropdown-rendered); parse it.
@@ -972,16 +1094,19 @@ class Filter:
             except ValueError:
                 unit = StatusUnit.CREDITS_2DP
         now = time.time()
+        _minute_limit, session_limit, week_limit = self._effective_credit_limits(
+            user if user is not None else {"id": user_id}
+        )
         parts = []
         for label, limit, win_secs in (
             (
                 "session",
-                self.valves.credits_per_session,
+                session_limit,
                 self.valves.session_window_minutes * 60,
             ),
             (
                 "week",
-                self.valves.sliding_window_credits,
+                week_limit,
                 self.valves.credit_window_minutes * 60,
             ),
         ):
@@ -1046,6 +1171,7 @@ class Filter:
             __model__["id"] if __model__ is not None else "default_model",
             extra,
             self._user_status_unit(__user__),
+            user=__user__,
         )
         await emitter(
             {"type": "status", "data": {"description": message, "done": False}}
@@ -1102,6 +1228,7 @@ class Filter:
                             model_id,
                             extra_credits,
                             self._user_status_unit(__user__),
+                            user=__user__,
                         ),
                         "done": True,
                     },
@@ -1183,14 +1310,14 @@ class Filter:
                     f"Or try again at {self._retry_time(wait_time)}."
                 )
 
-            if self._credit_limits_configured():
+            if self._credit_limits_configured(__user__):
                 (
                     credit_limited,
                     credit_wait,
                     used_credits,
                     credit_limit,
                     credit_window_label,
-                ) = self.credit_limited(user_id, model_id)
+                ) = self.credit_limited(user_id, model_id, user=__user__)
                 if credit_limited:
                     raise Exception(
                         f"Credit limit exceeded. You have used {used_credits:.1f} of {credit_limit} credits ({credit_window_label} window) on model '{model_id}'. Please try again at {self._retry_time(credit_wait)}."
@@ -1231,7 +1358,9 @@ class Filter:
             elif self.valves.estimate_nonstreaming_tokens and not is_web_ui:
                 estimate = self._estimate_input_tokens(body)
                 if estimate > 0:
-                    member = self._record_usage(user_id, model_id, estimate, 0, 0)
+                    member = self._record_usage(
+                        user_id, model_id, estimate, 0, 0, user=__user__
+                    )
                     # Remember which record holds this turn's estimate: when
                     # an outlet invocation later reports exact usage (Open
                     # WebUI v0.12+ with ENABLE_API_OUTLET_FILTERS), it
@@ -1245,11 +1374,11 @@ class Filter:
                                 self._get_namespace(model_id), user_id, turn_id
                             ),
                             member,
-                            ex=self._credit_retention_secs(),
+                            ex=self._credit_retention_secs(__user__),
                         )
 
-            if self.valves.cap_max_tokens_to_budget and self._credit_limits_configured():
-                self._cap_max_tokens(body, user_id, model_id)
+            if self.valves.cap_max_tokens_to_budget and self._credit_limits_configured(__user__):
+                self._cap_max_tokens(body, user_id, model_id, user=__user__)
 
         return body
 
@@ -1284,7 +1413,7 @@ class Filter:
         except Exception as e:
             print(f"rate-limiter: in-flight refresh failed: {e}")
 
-        if not self._credit_limits_configured():
+        if not self._credit_limits_configured(__user__):
             return event
 
         # Live status: estimate in-flight decode cost from content deltas.
@@ -1343,7 +1472,14 @@ class Filter:
         model_id = __model__["id"] if __model__ is not None else "default_model"
         try:
             self._clear_live_status(__user__, __metadata__)
-            self._record_usage(user_id, model_id, input_tokens, cached_tokens, output_tokens)
+            self._record_usage(
+                user_id,
+                model_id,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                user=__user__,
+            )
 
             # The turn finished: free its in-flight slot now rather than
             # waiting out the silence TTL.
@@ -1422,7 +1558,7 @@ class Filter:
         if already_recorded:
             # The stream hook already accounted this turn; still refresh the
             # status line so the user sees post-turn numbers.
-            if self.valves.show_usage_status and self._credit_limits_configured():
+            if self.valves.show_usage_status and self._credit_limits_configured(__user__):
                 await self._emit_usage_status(
                     __event_emitter__, __user__, user_id, model_id
                 )
@@ -1446,7 +1582,7 @@ class Filter:
             except Exception as e:
                 print(f"rate-limiter: in-flight release failed: {e}")
 
-        if not self._credit_limits_configured():
+        if not self._credit_limits_configured(__user__):
             return body
 
         usage = body.get("usage")
@@ -1478,7 +1614,14 @@ class Filter:
                         self._credit_key(namespace, user_id), est_member
                     )
                     self._get_redis().delete(est_key)
-            self._record_usage(user_id, model_id, input_tokens, cached_tokens, output_tokens)
+            self._record_usage(
+                user_id,
+                model_id,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                user=__user__,
+            )
             # Mark the turn accounted so a repeated outlet invocation (or a
             # late-arriving usage-bearing chunk) cannot double-charge it.
             if turn_id and not (chat_id and message_id):
