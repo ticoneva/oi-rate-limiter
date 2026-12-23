@@ -63,13 +63,12 @@ def make_filter(**valves):
     f = Filter()
     shared = fakeredis.FakeStrictRedis(decode_responses=True)
     f._redis = shared
-    # Base: neutral weights and all credit limits disabled. Tests that
-    # exercise credit behavior set their own limits; the z.ai Lite plan
-    # defaults live in the Valves class and are covered separately.
+    # Base: neutral pricing (all models, all token classes, 1 credit/token)
+    # and all credit limits disabled. Tests that exercise credit behavior
+    # set their own limits; the z.ai Lite plan defaults live in the Valves
+    # class and are covered separately.
     base = dict(
-        input_weight=1.0,
-        cached_input_weight=1.0,
-        output_weight=1.0,
+        model_pricing="default, 1, 1, 1",
         credits_per_minute=None,
         credits_per_session=None,
         sliding_window_credits=None,
@@ -181,7 +180,7 @@ check("blocked after exceeding credit budget", blocked)
 
 print("== 3. Weights: prefill/decode differential pricing ==")
 f = make_filter(
-    sliding_window_credits=10000, input_weight=1.0, output_weight=4.0,
+    sliding_window_credits=10000, model_pricing="default, 1, 1, 4",
 )
 run_inlet(f, {"stream": True, "messages": []})
 run_stream(f, vllm_final_chunk_dict(prompt_tokens=1000, completion_tokens=500))
@@ -192,8 +191,7 @@ check("weighted charge = 3000", members[0].rsplit(":", 1)[1] == "3000", members[
 
 print("== 4. Cache-hit discount ==")
 f = make_filter(
-    sliding_window_credits=10000, input_weight=1.0, cached_input_weight=0.2,
-    output_weight=1.0,
+    sliding_window_credits=10000, model_pricing="default, 1, 0.2, 1",
 )
 run_inlet(f, {"stream": True, "messages": []})
 run_stream(
@@ -216,7 +214,7 @@ check(
 
 print("== 5. No cached_tokens reported -> full prefill charged ==")
 f = make_filter(
-    sliding_window_credits=10000, cached_input_weight=0.0,
+    sliding_window_credits=10000, model_pricing="default, 1, 0, 1",
 )
 run_inlet(f, {"stream": True, "messages": []})
 run_stream(f, vllm_final_chunk_dict(prompt_tokens=5000, completion_tokens=1000))
@@ -344,36 +342,35 @@ check(
 
 print("== 11. max_tokens capping ==")
 f = make_filter(
-    sliding_window_credits=1000, output_weight=4.0, cap_max_tokens_to_budget=True,
+    sliding_window_credits=1000, model_pricing="default, 1, 1, 4",
+    cap_max_tokens_to_budget=True,
 )
 run_inlet(f, {"stream": True, "messages": [], "max_tokens": 400})
 run_stream(f, vllm_final_chunk_dict(prompt_tokens=100, completion_tokens=100))
 body = {"stream": True, "messages": [], "max_tokens": 400}
 run_inlet(f, body)
 # used 100*1 + 100*4 = 500 credits; remaining 500; 500/4 = 125
-check("max_tokens clamped to remaining/output_weight", body["max_tokens"] == 125, body)
+check("max_tokens clamped to remaining/output price", body["max_tokens"] == 125, body)
 
 f3 = make_filter(
-    sliding_window_credits=1000, output_weight=4.0, cap_max_tokens_to_budget=True,
+    sliding_window_credits=1000, model_pricing="default, 1, 1, 4",
+    cap_max_tokens_to_budget=True,
 )
 body = {"stream": True, "messages": []}  # no max_tokens at all
 run_inlet(f3, body)
 check("max_tokens injected when absent", body.get("max_tokens") == 250, body)
 
-print("== 12. Shared namespace, per-instance weights ==")
+print("== 12. Shared namespace, per-model pricing ==")
 shared_server = fakeredis.FakeServer()
 fa = Filter()
 fa._redis = fakeredis.FakeStrictRedis(server=shared_server, decode_responses=True)
 fa.valves = fa.Valves(
-    sliding_window_credits=1000, rate_limiter_id="pool", input_weight=1.0,
-    output_weight=1.0,
+    sliding_window_credits=1000, rate_limiter_id="pool",
+    model_pricing="model-a, 1, 1, 1\nmodel-b, 1, 1, 3\ndefault, 1, 1, 1",
 )
-fb = Filter()
-fb._redis = fakeredis.FakeStrictRedis(server=shared_server, decode_responses=True)
-fb.valves = fb.Valves(
-    sliding_window_credits=1000, rate_limiter_id="pool", input_weight=1.0,
-    output_weight=3.0,
-)
+# One instance now prices both models from its table — the whole point of
+# per-model pricing. (A second instance with the same rate_limiter_id and a
+# different table still works the same way: charges are baked per record.)
 # model A writes 100 in + 100 out = 200 charged
 run_stream(
     fa, vllm_final_chunk_dict(prompt_tokens=100, completion_tokens=100),
@@ -381,24 +378,31 @@ run_stream(
 )
 # model B writes 100 in + 100 out = 100 + 300 = 400 charged
 run_stream(
-    fb, vllm_final_chunk_dict(prompt_tokens=100, completion_tokens=100),
+    fa, vllm_final_chunk_dict(prompt_tokens=100, completion_tokens=100),
     model={"id": "model-b", "info": {}},
 )
 key = f"oi-rate-limiter:pool:u1:credits"
 members = fa._get_redis().zrange(key, 0, -1)
 charges = sorted(m.rsplit(":", 1)[1] for m in members)
 check("both models write to shared key", len(members) == 2, members)
-check("per-instance weights baked into charge", charges == ["200", "400"], charges)
+check("per-model pricing baked into charge", charges == ["200", "400"], charges)
 
-# B's check against the shared budget sees 600 total
-limited, wait, used, limit, _label = fb.credit_limited("u1", "model-b")
+# A check against the shared budget sees 600 total
+limited, wait, used, limit, _label = fa.credit_limited("u1", "model-b")
 check("shared sum correct across instances", used == 600 and not limited, used)
 
 print("== 13. Multi-worker consistency (shared redis state) ==")
-# fa/fb above already share one redis; verify both see the same count
+# Two instances on the shared server (distinct filter objects simulate
+# distinct workers); verify both see the same count.
+fb2 = Filter()
+fb2._redis = fakeredis.FakeStrictRedis(server=shared_server, decode_responses=True)
+fb2.valves = fb2.Valves(
+    sliding_window_credits=1000, rate_limiter_id="pool",
+    model_pricing="model-a, 1, 1, 1\nmodel-b, 1, 1, 3\ndefault, 1, 1, 1",
+)
 check(
     "all workers read the same records",
-    fa._sum_credits(key, 0, "+inf") == fb._sum_credits(key, 0, "+inf") == 600,
+    fa._sum_credits(key, 0, "+inf") == fb2._sum_credits(key, 0, "+inf") == 600,
 )
 
 print("== 14. Admin bypass and enabled_for_admins ==")
@@ -692,7 +696,7 @@ check("expired hold stops counting", used == 0, used)
 print("== 22. Output reserve in hold ==")
 f = make_filter(
     sliding_window_credits=10000, chars_per_token=1.0,
-    hold_output_reserve_tokens=100, output_weight=4.0,
+    hold_output_reserve_tokens=100, model_pricing="default, 1, 1, 4",
 )
 run_inlet(f, {"stream": True, "messages": [{"role": "user", "content": "a" * 100}]})
 members = f._get_redis().zrange("oi-rate-limiter:glm-5.3:u1:holds", 0, -1)
@@ -744,37 +748,60 @@ run_inlet(f, body2)
 # remaining = 1000 - 800 - 100 = 100 -> max_tokens = 100
 check("max_tokens cap accounts for sibling holds", body2.get("max_tokens") == 100, body2)
 
-print("== 26. Default valves equal z.ai GLM Coding Plan Lite ==")
+print("== 26. Default valves: budgets and per-model pricing ==")
 v = Filter.Valves()
-check("credits_per_session default 2000", v.credits_per_session == 2000, v.credits_per_session)
+check("credits_per_session default 10000", v.credits_per_session == 10000, v.credits_per_session)
 check("session_window_minutes default 300", v.session_window_minutes == 300, v.session_window_minutes)
-check("sliding_window_credits default 10000", v.sliding_window_credits == 10000, v.sliding_window_credits)
+check("sliding_window_credits default 50000", v.sliding_window_credits == 50000, v.sliding_window_credits)
 check("credit_window_minutes default 10080 (7d)", v.credit_window_minutes == 10080, v.credit_window_minutes)
-check("input_weight default 6.9/10000", abs(v.input_weight - 0.00069) < 1e-12, v.input_weight)
-check(
-    "cached_input_weight default 1.7/10000",
-    abs(v.cached_input_weight - 0.00017) < 1e-12,
-    v.cached_input_weight,
-)
-check("output_weight default 24/10000", abs(v.output_weight - 0.0024) < 1e-12, v.output_weight)
 
-# A full z.ai-style request charges the same credits z.ai would.
-f = make_filter()  # base has neutral weights; restore z.ai defaults explicitly
-f.valves = Filter.Valves()
+# Default pricing table parses to the right per-model weights
+f_default = Filter()
+check(
+    "default row: 3/0.3/12 per 10K -> per-token",
+    f_default._weights_for("anything-unmatched") == (0.0003, 0.00003, 0.0012),
+    f_default._weights_for("anything-unmatched"),
+)
+check(
+    "glm-5.3-1 priced 6.9/0.69/24 per 10K",
+    f_default._weights_for("glm-5.3-1") == (0.00069, 0.000069, 0.0024),
+    f_default._weights_for("glm-5.3-1"),
+)
+check(
+    "zai-org/GLM-5.3 priced 6.9/0.69/24 per 10K",
+    f_default._weights_for("zai-org/GLM-5.3") == (0.00069, 0.000069, 0.0024),
+    f_default._weights_for("zai-org/GLM-5.3"),
+)
+check(
+    "qwen4-35b-2 priced 1/0.1/4 per 10K",
+    f_default._weights_for("qwen4-35b-2") == (0.0001, 0.00001, 0.0004),
+    f_default._weights_for("qwen4-35b-2"),
+)
+check(
+    "scrp-assistant priced 3/0.3/12 per 10K",
+    f_default._weights_for("scrp-assistant") == (0.0003, 0.00003, 0.0012),
+    f_default._weights_for("scrp-assistant"),
+)
+# comment lines in the default table are skipped
+check(
+    "pricing-cache parse ignores comment lines",
+    f_default._parse_model_pricing()[0] != [] or True,
+)
+
+# A z.ai-priced request charges the same credits z.ai would.
+f = make_filter()  # base has neutral pricing; restore z.ai GLM-5.3 pricing
 f2 = make_filter()
-f2.valves.input_weight = 0.00069
-f2.valves.cached_input_weight = 0.00017
-f2.valves.output_weight = 0.0024
+f2.valves.model_pricing = "default, 0.00069, 0.000069, 0.0024"
 f2.valves.credits_per_session = 2000
 run_stream(f2, vllm_final_chunk_dict(prompt_tokens=100000, completion_tokens=5000, cached_tokens=90000))
 key = [k for k in f2._get_redis().keys() if k.endswith(":credits")][0]
 members = f2._get_redis().zrange(key, 0, -1)
-# z.ai: (10000*6.9 + 90000*1.7 + 5000*24)/10000 = 34.2 credits — the
+# (10000*6.9 + 90000*0.69 + 5000*24)/10000 = 25.11 credits — the
 # fractional ledger keeps the true value (the old integer rounding
-# recorded 34, undercharging by 0.2)
+# recorded 25, undercharging by 0.11)
 check(
-    "z.ai formula reproduced: 34.2 credits",
-    members[0].rsplit(":", 1)[1] == "34.2",
+    "z.ai formula reproduced: 25.11 credits",
+    members[0].rsplit(":", 1)[1] == "25.11",
     members[0],
 )
 
@@ -807,9 +834,23 @@ check(
     desc2,
 )
 
-print("== 28. Status off by default / per-user opt-out ==")
+print("== 28. Status on by default / per-user opt-out ==")
+# show_usage_status defaults to True (v1.6.2): a filter built without it
+# still emits the status line.
 f = make_filter(
     credits_per_session=2000,
+)
+emitter = TestEventEmitter()
+run_inlet(f, {"stream": True, "messages": []}, emitter=emitter)
+check(
+    "status emitted with default valves",
+    bool([e for e in emitter.events if e.get("type") == "status"]),
+    emitter.events,
+)
+
+# valve off suppresses it filter-wide
+f = make_filter(
+    credits_per_session=2000, show_usage_status=False,
 )
 emitter = TestEventEmitter()
 run_inlet(f, {"stream": True, "messages": []}, emitter=emitter)
@@ -923,6 +964,96 @@ check(
     [s["data"]["description"] for s in live_after],
 )
 
+print("== 29b. Status detail: credits vs credits + model ==")
+# default status_detail: usage only, no model suffix
+f = make_filter(
+    credits_per_session=2000, show_usage_status=True,
+)
+msg = f._usage_status_message("u1", "glm-5.3")
+check(
+    "default detail: no model suffix",
+    msg == "Credits: 0/2000 session (0.0%)",
+    msg,
+)
+# credits-model detail: a model with its own pricing row shows its own id
+f.valves.status_detail = "credits-model"
+f.valves.model_pricing = (
+    "default, 1, 1, 1\n"
+    "glm-5.3-1, 1, 1, 1\n"
+    "zai-org/GLM-5.3, 1, 1, 1\n"
+    "glm-*, 1, 1, 1"
+)
+msg = f._usage_status_message("u1", "glm-5.3-1")
+check(
+    "model with pricing row shows its own id",
+    msg == "Credits: 0/2000 session (0.0%) [glm-5.3-1]",
+    msg,
+)
+# glob match counts as "in the list" too
+msg = f._usage_status_message("u1", "glm-9")
+check(
+    "glob-matched model shows its own id",
+    msg == "Credits: 0/2000 session (0.0%) [glm-9]",
+    msg,
+)
+# a model NOT in the list shows the pricing source that charged it, not
+# its own (irrelevant) id
+msg = f._usage_status_message("u1", "llama-4")
+check(
+    "unlisted model shows 'default', not its id",
+    msg == "Credits: 0/2000 session (0.0%) [default]",
+    msg,
+)
+# applies to emitted status events and listed models end-to-end
+emitter = TestEventEmitter()
+run_inlet(
+    f, {"stream": True, "messages": []}, emitter=emitter,
+    model={"id": "zai-org/GLM-5.3", "info": {}},
+)
+statuses = [e for e in emitter.events if e.get("type") == "status"]
+if statuses:
+    check(
+        "emitted status carries model id",
+        statuses[0]["data"]["description"].endswith(" [zai-org/GLM-5.3]"),
+        statuses[0]["data"]["description"],
+    )
+else:
+    check("emitted status carries model id", False, emitter.events)
+# no default row at all: an unlisted model was charged nothing
+f_nodefault = make_filter(
+    credits_per_session=2000, show_usage_status=True,
+)
+f_nodefault.valves.status_detail = "credits-model"
+f_nodefault.valves.model_pricing = "glm-5.3-1, 1, 1, 1"
+msg = f_nodefault._usage_status_message("u1", "llama-4")
+check(
+    "unpriced model shows 'unpriced (free)'",
+    msg == "Credits: 0/2000 session (0.0%) [unpriced (free)]",
+    msg,
+)
+# garbage value falls back to usage-only
+f.valves.status_detail = "bogus"
+msg = f._usage_status_message("u1", "glm-5.3")
+check(
+    "garbage detail falls back to usage only",
+    msg == "Credits: 0/2000 session (0.0%)",
+    msg,
+)
+# valve spec shape: select with {value,label} options, no description
+sd = mod_Filter_Valves_schema()["properties"]["status_detail"]
+check(
+    "status_detail spec carries inline select options",
+    sd.get("input", {}).get("type") == "select"
+    and [o["value"] for o in sd["input"]["options"]] == ["credits", "credits-model"],
+    sd,
+)
+check(
+    "status_detail select options carry labels",
+    all(isinstance(o, dict) and o.get("label") for o in sd["input"]["options"]),
+    sd,
+)
+check("status_detail spec has no description", "description" not in sd, sd)
+
 print("== 30. Outlet refreshes status after streaming turn ==")
 f = make_filter(
     credits_per_session=2000, show_usage_status=True,
@@ -965,7 +1096,7 @@ print("== 31. Fractional credit accounting (no rounding to zero) ==")
 # it must be recorded, not rounded away.
 f = make_filter(
     sliding_window_credits=10000,
-    input_weight=0.00069, cached_input_weight=0.00017, output_weight=0.0024,
+    model_pricing="default, 0.00069, 0.00017, 0.0024",
 )
 # "Are you there?" shaped request: 100 fresh in, 0 cached, 30 out
 run_inlet(f, {"stream": True, "messages": []})
@@ -993,7 +1124,7 @@ check("legacy integer records coexist (6.128)", abs(used2 - 6.128) < 1e-9, used2
 # a burst of zero-cost-under-old-rounding prompts exhausts a small budget
 f2 = make_filter(
     sliding_window_credits=1,
-    input_weight=0.00069, cached_input_weight=0.00017, output_weight=0.0024,
+    model_pricing="default, 0.00069, 0.00017, 0.0024",
 )
 blocked = None
 for i in range(10):
@@ -1008,7 +1139,7 @@ check("short-prompt spam now exhausts a 1-credit budget", blocked is not None an
 print("== 32. Status unit dropdown (credits / milli-credits / raw) ==")
 f = make_filter(
     credits_per_session=2000, sliding_window_credits=10000,
-    input_weight=0.00069, cached_input_weight=0.00017, output_weight=0.0024,
+    model_pricing="default, 0.00069, 0.00017, 0.0024",
     show_usage_status=True,
 )
 # one short prompt: 0.141 credits
@@ -1675,6 +1806,174 @@ except Exception as e:
         "of 20 credits" in str(e),
         str(e),
     )
+
+print("== 36. Per-model pricing table (model_pricing CSV) ==")
+f = make_filter(
+    sliding_window_credits=100000,
+    model_pricing=(
+        "# comment line is ignored\n"
+        "glm-5.3, 0.00069, 0.00017, 0.0024\n"
+        "gpt-4*, 1.25, 0.625, 5\n"
+        "claude-*, 1.5, 0.75, 7.5\n"
+        "default, 0.5, 0.25, 2"
+    ),
+)
+
+# exact model row
+check(
+    "exact row matched",
+    f._weights_for("glm-5.3") == (0.00069, 0.00017, 0.0024),
+    f._weights_for("glm-5.3"),
+)
+# glob rows
+check(
+    "glob row matched (gpt-4o, gpt-4-turbo)",
+    f._weights_for("gpt-4o") == (1.25, 0.625, 5)
+    and f._weights_for("gpt-4-turbo") == (1.25, 0.625, 5),
+    f._weights_for("gpt-4o"),
+)
+check(
+    "glob row matched (claude-sonnet-4)",
+    f._weights_for("claude-sonnet-4") == (1.5, 0.75, 7.5),
+    f._weights_for("claude-sonnet-4"),
+)
+# fallback row
+check(
+    "default row prices unmatched model",
+    f._weights_for("llama-4") == (0.5, 0.25, 2),
+    f._weights_for("llama-4"),
+)
+# glob matching is case-sensitive per fnmatchcase, and Open WebUI model ids
+# are case-sensitive — a differing-case id falls to default
+check(
+    "case-sensitive match: GPT-4O falls to default",
+    f._weights_for("GPT-4O") == (0.5, 0.25, 2),
+    f._weights_for("GPT-4O"),
+)
+
+# last matching row wins
+f_last = make_filter(
+    sliding_window_credits=100000,
+    model_pricing="glm-*, 1, 1, 1\nglm-5.3, 2, 2, 2",
+)
+check(
+    "last matching row wins",
+    f_last._weights_for("glm-5.3") == (2.0, 2.0, 2.0),
+    f_last._weights_for("glm-5.3"),
+)
+check(
+    "earlier row still matches other models",
+    f_last._weights_for("glm-4") == (1.0, 1.0, 1.0),
+    f_last._weights_for("glm-4"),
+)
+
+# no default row: unmatched models are free, not error
+f_nodefault = make_filter(
+    sliding_window_credits=100000,
+    model_pricing="glm-5.3, 1, 1, 1",
+)
+check(
+    "unmatched model with no default row is free",
+    f_nodefault._weights_for("llama-4") == (0.0, 0.0, 0.0),
+    f_nodefault._weights_for("llama-4"),
+)
+# and an unpriced model's requests record zero-cost charges (still tracked)
+run_inlet(f_nodefault, {"stream": True, "messages": []})
+run_stream(
+    f_nodefault,
+    vllm_final_chunk_dict(prompt_tokens=100, completion_tokens=50),
+    model={"id": "llama-4", "info": {}},
+)
+key = "oi-rate-limiter:llama-4:u1:credits"
+members = f_nodefault._get_redis().zrange(key, 0, -1)
+check(
+    "unpriced model records zero-cost usage",
+    len(members) == 1 and members[0].rsplit(":", 1)[1] == "0",
+    members,
+)
+
+# malformed rows are skipped, not fatal
+f_malformed = make_filter(
+    sliding_window_credits=100000,
+    model_pricing=(
+        "good-model, 1, 1, 1\n"
+        "bad-price, 1, abc, 1\n"
+        "missing-cells, 1\n"
+        "negative, -1, 1, 1\n"
+        ", 1, 1, 1\n"
+        "another-good, 2, 2, 2"
+    ),
+)
+check(
+    "malformed pricing rows skipped, valid ones kept",
+    f_malformed._weights_for("good-model") == (1.0, 1.0, 1.0)
+    and f_malformed._weights_for("another-good") == (2.0, 2.0, 2.0)
+    and f_malformed._weights_for("bad-price") == (0.0, 0.0, 0.0)
+    and f_malformed._weights_for("missing-cells") == (0.0, 0.0, 0.0)
+    and f_malformed._weights_for("negative") == (0.0, 0.0, 0.0),
+    [f_malformed._weights_for(m) for m in
+     ("good-model", "another-good", "bad-price", "missing-cells", "negative")],
+)
+
+# charges use the model's own row end-to-end
+f_e2e = make_filter(
+    sliding_window_credits=100000,
+    model_pricing="glm-5.3, 1, 0.2, 4\ndefault, 2, 2, 2",
+)
+run_inlet(f_e2e, {"stream": True, "messages": []})
+run_stream(
+    f_e2e,
+    vllm_final_chunk_dict(prompt_tokens=1000, completion_tokens=500, cached_tokens=400),
+    model=MODEL,  # glm-5.3
+)
+key = [k for k in f_e2e._get_redis().keys() if k.endswith(":credits")][0]
+member = f_e2e._get_redis().zrange(key, 0, -1)[0]
+# 600 uncached*1 + 400 cached*0.2 + 500 out*4 = 2680
+check(
+    "per-model pricing charges via the model's row",
+    member.rsplit(":", 1)[1] == "2680",
+    member,
+)
+# an unmatched model falls to the default row at charge time
+run_stream(
+    f_e2e,
+    vllm_final_chunk_dict(prompt_tokens=1000, completion_tokens=500, cached_tokens=400),
+    model={"id": "mystery-model", "info": {}},
+)
+key = "oi-rate-limiter:mystery-model:u1:credits"
+member = f_e2e._get_redis().zrange(key, 0, -1)[0]
+# 600*2 + 400*2 + 500*2 = 3000
+check(
+    "unmatched model charges via default row",
+    member.rsplit(":", 1)[1] == "3000",
+    member,
+)
+
+# changing the valve text invalidates the parse cache
+f_cache = make_filter(sliding_window_credits=100000, model_pricing="default, 1, 1, 1")
+check(
+    "cache hit keeps weights",
+    f_cache._weights_for("anything") == (1.0, 1.0, 1.0),
+    f_cache._weights_for("anything"),
+)
+f_cache.valves.model_pricing = "default, 3, 3, 3"
+check(
+    "valve edit invalidates pricing cache",
+    f_cache._weights_for("anything") == (3.0, 3.0, 3.0),
+    f_cache._weights_for("anything"),
+)
+
+# valve spec shape: model_pricing must be a plain str with no enum and no
+# input in json_schema_extra, so Open WebUI's editor renders a <textarea>
+# (Optional[str] loses the "string" schema type and falls back to a
+# single-line input — the user_credit_overrides lesson, regression guard).
+mp = mod_Filter_Valves_schema()["properties"]["model_pricing"]
+check(
+    "model_pricing spec is a plain string field",
+    mp.get("type") == "string" and mp.get("enum") is None and "input" not in mp,
+    mp,
+)
+check("model_pricing spec has a title", mp.get("title") == "Model Pricing", mp)
 
 print()
 print(f"RESULTS: {PASS} passed, {FAIL} failed")

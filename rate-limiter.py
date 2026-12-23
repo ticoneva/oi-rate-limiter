@@ -3,12 +3,13 @@ title: Rate and Credit Limit Filter
 author: Vinci Chow
 author_url: https://github.com/ticoneva
 funding_url: https://github.com/open-webui
-version: 1.5.0
+version: 1.6.3
 license: MIT
 """
 
 import asyncio
 import csv
+import fnmatch
 import io
 import json
 import math
@@ -59,15 +60,15 @@ class Filter:
             default=None,
             description=(
                 "Credit budget per minute per user. Credits are weighted tokens: "
-                "input_weight x uncached prefill + cached_input_weight x cached prefill "
-                "+ output_weight x decode. None disables this period."
+                "per-model prices from model_pricing applied to uncached prefill, "
+                "cached prefill, and decode. None disables this period."
             ),
         )
         credits_per_session: Optional[int] = Field(
-            default=2000,
+            default=10000,
             description=(
-                "Credit budget per session window per user. Defaults to z.ai's "
-                "GLM Coding Plan Lite 5-hour allowance (2,000 credits)."
+                "Credit budget per session window per user (default 10,000 "
+                "credits per 5 hours)."
             ),
         )
         session_window_minutes: int = Field(
@@ -75,10 +76,10 @@ class Filter:
             description="Duration of the session credit window in minutes.",
         )
         sliding_window_credits: Optional[int] = Field(
-            default=10000,
+            default=50000,
             description=(
-                "Credit budget within the credit sliding window. Defaults to "
-                "z.ai's GLM Coding Plan Lite weekly allowance (10,000 credits)."
+                "Credit budget within the credit sliding window (default "
+                "50,000 credits per week)."
             ),
         )
         credit_window_minutes: int = Field(
@@ -127,29 +128,38 @@ class Filter:
                 }
             },
         )
-        input_weight: float = Field(
-            default=0.00069,
-            description=(
-                "Credit cost of one uncached prefill (input) token. Default is "
-                "z.ai's GLM-5.3 input multiplier (6.9) / 10,000, so one unit "
-                "equals one z.ai credit."
+        model_pricing: str = Field(
+            default=(
+                "# model, input, cached_input, output (per-token credit cost;\n"
+                "# the table below is stated per 10K tokens: 3 -> 0.0003)\n"
+                "default, 0.0003, 0.00003, 0.0012\n"
+                "scrp-assistant, 0.0003, 0.00003, 0.0012\n"
+                "mistral-5-flash, 0.0003, 0.00003, 0.0012\n"
+                "mistral-5-flash-1, 0.0003, 0.00003, 0.0012\n"
+                "mistral-5-flash-2, 0.0003, 0.00003, 0.0012\n"
+                "zai-org/GLM-5.3, 0.00069, 0.000069, 0.0024\n"
+                "glm-5.3-1, 0.00069, 0.000069, 0.0024\n"
+                "glm-5.3-2, 0.00069, 0.000069, 0.0024\n"
+                "scrp-assistant-flash, 0.0001, 0.00001, 0.0004\n"
+                "vision, 0.0001, 0.00001, 0.0004\n"
+                "Qwen/Qwen4-35B-A3B, 0.0001, 0.00001, 0.0004\n"
+                "qwen4-35b-1, 0.0001, 0.00001, 0.0004\n"
+                "qwen4-35b-2, 0.0001, 0.00001, 0.0004"
             ),
-        )
-        cached_input_weight: float = Field(
-            default=0.00017,
             description=(
-                "Credit cost of one cache-hit prefill token (vLLM prefix cache and "
-                "LMCache hits). Default is z.ai's GLM-5.3 cached-input multiplier "
-                "(1.7) / 10,000. Requires vLLM started with "
-                "--enable-prompt-tokens-details; falls back to full input cost when "
-                "the backend does not report cached_tokens."
-            ),
-        )
-        output_weight: float = Field(
-            default=0.0024,
-            description=(
-                "Credit cost of one decode (output) token. Default is z.ai's "
-                "GLM-5.3 output multiplier (24) / 10,000."
+                "Per-model credit pricing, one CSV line per model: "
+                "'model, input, cached_input, output' — the credit cost of one "
+                "uncached prefill / cache-hit prefill / decode token for that "
+                "model. 'model' is the Open WebUI model id; glob patterns like "
+                "'gpt-4*' match several models at once, and the special row "
+                "'default' prices any model no other row matches (a model that "
+                "matches no row at all prices at 0, i.e. free). When several "
+                "rows match, the last one wins. Values are PER-TOKEN costs: "
+                "divide your per-10K-token price by 10,000 (e.g. 3 per 10K -> "
+                "0.0003). Cached-input pricing requires vLLM started with "
+                "--enable-prompt-tokens-details; backends that do not report "
+                "cached_tokens are charged the full input price. Lines "
+                "starting with # are comments."
             ),
         )
         inject_usage_stream_options: bool = Field(
@@ -177,8 +187,8 @@ class Filter:
             default=False,
             description=(
                 "Clamp the request's max_tokens to the remaining credit budget "
-                "divided by output_weight, bounding overshoot on the final request "
-                "before a limit is hit."
+                "divided by the model's output price, bounding overshoot on the "
+                "final request before a limit is hit."
             ),
         )
         hold_credits_at_inlet: bool = Field(
@@ -208,13 +218,40 @@ class Filter:
             ),
         )
         show_usage_status: bool = Field(
-            default=False,
+            default=True,
             description=(
                 "Emit a status event at request time showing the user's current "
                 "credit consumption for the session and sliding windows, e.g. "
-                "'Credits: 340/2000 session (17%) - 4210/10000 week (42%)'. "
+                "'Credits: 340/10000 session (3%) - 4210/50K week (8%)'. "
                 "Visible in the web UI; API clients ignore status events."
             ),
+        )
+        status_detail: str = Field(
+            default="credits",
+            # Select valve: {value,label} options, no description (Open WebUI
+            # renders a select description as a duplicated placeholder item —
+            # see the status_unit comment above).
+            json_schema_extra={
+                "input": {
+                    "type": "select",
+                    "options": [
+                        {
+                            "value": "credits",
+                            "label": "credits — usage only",
+                        },
+                        {
+                            "value": "credits-model",
+                            "label": (
+                                "credits + model — usage line ends with the "
+                                "model that priced it: its id when it has a "
+                                "pricing row, else the row that charged it "
+                                "(default / unpriced), e.g. '... (8%) "
+                                "[glm-5.3-1]'"
+                            ),
+                        },
+                    ],
+                }
+            },
         )
         status_interval_seconds: int = Field(
             default=5,
@@ -266,8 +303,8 @@ class Filter:
             description=(
                 "Optional namespace for this rate limiter. If empty, the model ID is used automatically. "
                 "Set the same ID on multiple rate-limiter instances to share tracking (global limiting). "
-                "Credit records store the charge computed with each instance's own weights, "
-                "so models with different weights can share one credit budget correctly."
+                "Credit records store the charge computed with each instance's model_pricing, "
+                "so models with different pricing can share one credit budget correctly."
             ),
         )
 
@@ -304,6 +341,10 @@ class Filter:
     def __init__(self):
         self._redis: Optional["redis.Redis"] = None
         self.valves = self.Valves()
+        # Cached parsed model_pricing: (raw_text, patterns, default_weights).
+        # patterns is [(fnmatch_pattern, weights)]; empty when no patterns
+        # configured. default_weights is None when no 'default' row is set.
+        self._pricing_cache: Optional[Tuple[str, list, Optional[tuple]]] = None
         # Per-instance live-status state: (user_id, chat_id, message_id) ->
         # [generated_chars, last_emit_ts]. Cleared when usage records.
         self._live: dict = {}
@@ -892,13 +933,105 @@ class Filter:
             return str(int(value))
         return repr(value)
 
-    def _charge_estimate(self, input_tokens: int) -> float:
+    @staticmethod
+    def _parse_price_cell(raw: str) -> Optional[float]:
+        """Parse a pricing cell; None on a missing/unparseable/negative value."""
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            print(f"rate-limiter: ignoring invalid price {raw!r}")
+            return None
+        if math.isnan(num) or math.isinf(num) or num < 0:
+            print(f"rate-limiter: ignoring invalid price {raw!r}")
+            return None
+        return num
+
+    def _parse_model_pricing(self) -> Tuple[list, Optional[tuple]]:
+        """Parse `valves.model_pricing` CSV lines into
+        (patterns, default_weights): patterns is [(pattern_str, weights)]
+        with weights = (input, cached_input, output), and default_weights
+        is the 'default' row's weights (None when absent — models matching
+        no row then price at 0, i.e. free). Last matching row wins by
+        simply being the last tried."""
+        raw = self.valves.model_pricing or ""
+        if self._pricing_cache is not None and self._pricing_cache[0] == raw:
+            return self._pricing_cache[1], self._pricing_cache[2]
+
+        patterns: list = []
+        default_weights: Optional[tuple] = None
+        for lineno, line in enumerate(raw.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            try:
+                row = next(csv.reader(io.StringIO(stripped)))
+            except csv.Error as e:
+                print(f"rate-limiter: skipping malformed pricing line {lineno}: {e}")
+                continue
+            if not row:
+                continue
+            model_key = row[0].strip()
+            if not model_key:
+                continue
+            weights = tuple(
+                self._parse_price_cell(row[i]) if i < len(row) else None
+                for i in (1, 2, 3)
+            )
+            if any(w is None for w in weights):
+                print(
+                    f"rate-limiter: skipping pricing line {lineno} "
+                    f"({model_key!r}): a weight is missing or invalid"
+                )
+                continue
+            if model_key == "default":
+                default_weights = weights
+            else:
+                patterns.append((model_key, weights))
+
+        self._pricing_cache = (raw, patterns, default_weights)
+        return patterns, default_weights
+
+    def _weights_for(self, model_id: str) -> tuple:
+        """(input, cached_input, output) weights for a model, from
+        `model_pricing`: the last matching row wins; else the 'default'
+        row; else (0, 0, 0) — unpriced models are free, not priced at the
+        default (mispricing an expensive model as cheap, or vice versa, is
+        worse than not charging for it)."""
+        patterns, default_weights = self._parse_model_pricing()
+        chosen: Optional[tuple] = None
+        for pattern, weights in patterns:
+            if fnmatch.fnmatchcase(model_id, pattern):
+                chosen = weights
+        if chosen is None:
+            chosen = default_weights
+        if chosen is None:
+            return (0.0, 0.0, 0.0)
+        return chosen
+
+    def _pricing_source_for(self, model_id: str) -> str:
+        """Which pricing row actually charges this model, for the status
+        line's model suffix: the model's own id when a (glob or exact) row
+        matched it; 'default' when the default row's prices applied; and
+        'unpriced (free)' when no row matched at all. The status line then
+        never shows a model id that had no hand in the charge."""
+        patterns, default_weights = self._parse_model_pricing()
+        for pattern, _weights in patterns:
+            if fnmatch.fnmatchcase(model_id, pattern):
+                return model_id
+        if default_weights is not None:
+            return "default"
+        return "unpriced (free)"
+
+    def _charge_estimate(self, input_tokens: int, model_id: str) -> float:
         """Credits reserved for a request at admission time (fractional —
         a short prompt reserves its true sub-credit cost instead of 0)."""
+        input_weight, _cached_weight, output_weight = self._weights_for(model_id)
         output_reserve = max(0, self.valves.hold_output_reserve_tokens)
         return round(
-            self.valves.input_weight * input_tokens
-            + self.valves.output_weight * output_reserve,
+            input_weight * input_tokens + output_weight * output_reserve,
             6,
         )
 
@@ -940,17 +1073,19 @@ class Filter:
         uncached = max(0, int(input_tokens) - cached)
         output = max(0, int(output_tokens))
 
-        # Charge with this instance's weights at write time, so models with
-        # different pricing can share one credit budget via rate_limiter_id.
-        # Full precision, not rounded: each request's sub-credit cost is kept
-        # so a burst of short prompts accumulates instead of each rounding
-        # away to zero (rounding happens only at display time). Six decimals
-        # bounds float noise; whole-credit charges serialize as integers so
-        # records are byte-identical to the pre-fractional format.
+        # Charge with the model's weights from model_pricing at write time,
+        # so models with different pricing can share one credit budget via
+        # rate_limiter_id. Full precision, not rounded: each request's
+        # sub-credit cost is kept so a burst of short prompts accumulates
+        # instead of each rounding away to zero (rounding happens only at
+        # display time). Six decimals bounds float noise; whole-credit
+        # charges serialize as integers so records are byte-identical to
+        # the pre-fractional format.
+        input_weight, cached_input_weight, output_weight = self._weights_for(model_id)
         charged = round(
-            self.valves.input_weight * uncached
-            + self.valves.cached_input_weight * cached
-            + self.valves.output_weight * output,
+            input_weight * uncached
+            + cached_input_weight * cached
+            + output_weight * output,
             6,
         )
 
@@ -1027,9 +1162,10 @@ class Filter:
         user: Optional[dict] = None,
     ):
         remaining = self._remaining_credits(user_id, model_id, user=user)
-        if remaining is None or self.valves.output_weight <= 0:
+        _in_w, _cached_w, output_weight = self._weights_for(model_id)
+        if remaining is None or output_weight <= 0:
             return
-        allowed = max(1, int(remaining / self.valves.output_weight))
+        allowed = max(1, int(remaining / output_weight))
         capped = False
         for field in ("max_tokens", "max_completion_tokens"):
             current = body.get(field)
@@ -1123,7 +1259,13 @@ class Filter:
             )
         if not parts:
             return "Credits: no limits configured"
-        return f"Credits: {' - '.join(parts)}"
+        message = f"Credits: {' - '.join(parts)}"
+        if self.valves.status_detail == "credits-model":
+            # Show the model that actually priced the usage — its own id
+            # when a pricing row matched, else the pricing row that did the
+            # charging (default / unpriced), not an id that charged nothing.
+            message += f" [{self._pricing_source_for(model_id)}]"
+        return message
 
     async def _tick_live_status(
         self,
@@ -1159,7 +1301,10 @@ class Filter:
         # request's input estimate).
         divisor = self.valves.chars_per_token or 3.0
         est_tokens = int(state[0] / divisor)
-        extra = self.valves.output_weight * est_tokens
+        _in_w, _cached_w, output_weight = self._weights_for(
+            __model__["id"] if __model__ is not None else "default_model"
+        )
+        extra = output_weight * est_tokens
 
         user_valves = __user__.get("valves")
         if user_valves is not None and not getattr(
@@ -1352,7 +1497,7 @@ class Filter:
             if streaming:
                 if self.valves.hold_credits_at_inlet:
                     estimate = self._estimate_input_tokens(body)
-                    hold = self._charge_estimate(estimate)
+                    hold = self._charge_estimate(estimate, model_id)
                     if hold > 0:
                         self._place_hold(user_id, model_id, hold)
             elif self.valves.estimate_nonstreaming_tokens and not is_web_ui:
@@ -1419,10 +1564,13 @@ class Filter:
         # Live status: estimate in-flight decode cost from content deltas.
         # The stream hook is invoked per chunk, so per-chunk state lives in
         # a shared per-instance dict keyed by (user, message).
+        _in_w, _cached_w, _out_w = self._weights_for(
+            __model__["id"] if __model__ is not None else "default_model"
+        )
         if (
             self.valves.show_usage_status
             and __event_emitter__ is not None
-            and self.valves.output_weight > 0
+            and _out_w > 0
         ):
             try:
                 await self._tick_live_status(

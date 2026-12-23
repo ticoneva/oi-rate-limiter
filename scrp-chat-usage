@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""
+scrp-chat-usage - Show your SCRP Chat (Open WebUI) credit usage.
+
+Calls the 'help' (Helper Bot) model on SCRP Chat with the
+credit_usage_admin_tool attached, so the server executes the tool and the
+model reports your usage. The result is rendered as horizontal bars.
+
+How it works (v0.12.5 server behavior, verified 2026-12):
+  - The OpenAI-compatible endpoint only executes tools server-side when the
+    request carries a chat_id + message id (the event emitter needs them);
+    a bare API call just returns raw tool_calls to the client.
+  - With chat fields present the HTTP body comes back "null" while the tool
+    loop runs and the finished message is saved in the chat, so the script
+    creates a temporary chat, fires the request, polls the saved message,
+    then deletes the chat.
+
+Credentials come from ~/.scrp/assistant.toml ([provider] base_url/api_key),
+the same file the scrp-assistant CLIs use.
+
+Usage:
+    scrp-chat-usage            # show session/week usage as horizontal bars
+    scrp-chat-usage --raw      # also print the model's verbatim reply
+    scrp-chat-usage --json     # print parsed usage as JSON
+"""
+
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+CONFIG_FILE = "~/.scrp/assistant.toml"
+MODEL = "help"
+TOOL_ID = "credit_usage_admin_tool"
+TIMEOUT_SECS = 120  # model + tool round trip
+BAR_WIDTH = 30
+
+PROMPT = (
+    "Call the credit usage tool to check MY OWN credit usage (user = me), "
+    "then repeat the tool result back to me verbatim, exactly as given, "
+    "with no additions."
+)
+
+
+def die(msg, code=1):
+    print(f"scrp-chat-usage: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config():
+    """Minimal TOML read: [provider] base_url / api_key from assistant.toml."""
+    import os
+
+    path = os.path.expanduser(CONFIG_FILE)
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError as e:
+        die(f"cannot read {path} ({e}); run assistant-setup first")
+
+    section = None
+    base_url = api_key = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1]
+            continue
+        if section != "provider" or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        value = value.strip().strip('"').strip("'")
+        if key.strip() == "base_url":
+            base_url = value
+        elif key.strip() == "api_key":
+            api_key = value
+    if not api_key:
+        die(f"no api_key under [provider] in {path}")
+    if not base_url:
+        die(f"no base_url under [provider] in {path}")
+    return base_url.rstrip("/"), api_key
+
+
+def api(base_url, api_key, method, path, body=None, timeout=60):
+    """One HTTP call; returns parsed JSON (or None for empty body)."""
+    url = base_url + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode()
+            return json.loads(text) if text else None
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode())
+        except Exception:
+            detail = None
+        msg = detail.get("detail") if isinstance(detail, dict) else detail
+        die(f"HTTP {e.code} on {path}: {msg or e.reason}")
+    except urllib.error.URLError as e:
+        die(f"cannot reach {base_url}: {e.reason}")
+
+
+def fetch_usage_text(base_url, api_key):
+    """Run the help-model tool call; return the model's final text."""
+    # 1. A scratch chat gives the tool loop its chat_id + message id.
+    chat = api(
+        base_url,
+        api_key,
+        "POST",
+        "/v1/chats/new",
+        {"chat": {"title": "scrp-chat-usage (temporary)"}},
+    )
+    chat_id = (chat or {}).get("id")
+    if not chat_id:
+        die("could not create a temporary chat")
+
+    message_id = f"m-{uuid.uuid4().hex[:12]}"
+    try:
+        # 2. The request itself. The HTTP body returns "null" (v0.12.5
+        # quirk: the tool loop runs inside the response handler that owns
+        # the chat), so success is judged by the saved message, not the body.
+        api(
+            base_url,
+            api_key,
+            "POST",
+            "/chat/completions",
+            {
+                "model": MODEL,
+                "stream": True,
+                "chat_id": chat_id,
+                "id": message_id,
+                "messages": [{"role": "user", "content": PROMPT}],
+                "tool_ids": [TOOL_ID],
+            },
+            timeout=TIMEOUT_SECS,
+        )
+
+        # 3. Poll the saved message until the tool loop finishes.
+        deadline = time.time() + TIMEOUT_SECS
+        text = None
+        while time.time() < deadline:
+            chat_data = api(base_url, api_key, "GET", f"/v1/chats/{chat_id}")
+            messages = (
+                (chat_data or {}).get("chat", {}).get("history", {}).get("messages", {})
+            )
+            message = messages.get(message_id) or {}
+            if message.get("done"):
+                # Prefer the structured output items; fall back to content.
+                parts = []
+                for item in message.get("output") or []:
+                    if item.get("type") == "message":
+                        for chunk in item.get("content") or []:
+                            if isinstance(chunk, dict) and chunk.get("text"):
+                                parts.append(chunk["text"])
+                text = "".join(parts) or message.get("content") or ""
+                if text.strip():
+                    break
+            if message.get("error"):
+                die(
+                    "the model reported an error: "
+                    f"{json.dumps(message['error'])[:300]}"
+                )
+            time.sleep(2)
+        if text is None or not text.strip():
+            die(f"timed out waiting for the usage report ({TIMEOUT_SECS}s)")
+        return text
+    finally:
+        # 4. Always remove the scratch chat.
+        try:
+            api(base_url, api_key, "DELETE", f"/v1/chats/{chat_id}")
+        except SystemExit:
+            pass
+
+
+# --- parsing the credit-admin-tool report ---------------------------------
+#
+# Expected shape (credit-admin-tool.py query_credit_usage output):
+#
+#   Credit usage for NAME <email>:
+#
+#   [namespace]
+#     records: 1840, total charged: 10988.07 credits
+#     tokens: 50743771 input (39063488 cached, 77% hit rate), 781852 output
+#     session (5h): 835.65 credits of 10000 budget (8.4%) over 169 requests
+#     week: 2859.99 credits of 50000 budget (5.7%) — resets in 5.4 days (...) over 726 requests
+#     all time: 10988.07 credits over 1840 requests
+
+NUM = r"([\d,.]+)"
+
+
+def _f(s):
+    try:
+        return float(str(s).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def parse_usage(text):
+    """Extract per-namespace window usage from the tool report."""
+    usage = {"user": "", "namespaces": []}
+    header = re.search(r"Credit usage for (.+):", text)
+    if header:
+        usage["user"] = header.group(1).strip()
+
+    current = None
+    for line in text.splitlines():
+        ns = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+        if ns:
+            current = {"namespace": ns.group(1), "windows": []}
+            usage["namespaces"].append(current)
+            continue
+        if current is None:
+            continue
+        m = re.match(
+            r"^\s*records:\s*(\d+),\s*total charged:\s*"
+            r"([\d.]+)\s*credits",
+            line,
+        )
+        if m:
+            current["records"] = int(m.group(1))
+            current["total"] = _f(m.group(2))
+            continue
+        m = re.match(r"^\s*tokens:\s*" + NUM + r"\s*input", line)
+        if m:
+            current["input_tokens"] = int(m.group(1).replace(",", ""))
+            cached = re.search(r"\(([\d,]+)\s*cached", line)
+            if cached:
+                current["cached_tokens"] = int(cached.group(1).replace(",", ""))
+            out = re.search(r",\s*([\d,]+)\s*output", line)
+            if out:
+                current["output_tokens"] = int(out.group(1).replace(",", ""))
+            continue
+        for label, key in (
+            (r"session \(5h\)", "session (5h)"),
+            (r"week", "week"),
+            (r"all time", "all time"),
+        ):
+            m = re.match(
+                r"^\s*" + label + r":\s*" + NUM + r"\s*credits"
+                r"(?:\s*of\s*" + NUM + r"\s*budget\s*\(([\d.]+)%\))?",
+                line,
+            )
+            if m:
+                window = {
+                    "label": key,
+                    "used": _f(m.group(1)),
+                }
+                if m.group(2):
+                    window["budget"] = _f(m.group(2))
+                    window["pct"] = float(m.group(3))
+                resets = re.search(r"resets in (.+?)\s+over\s+\d+\s+requests?", line)
+                if resets:
+                    window["resets"] = resets.group(1).strip()
+                count = re.search(r"over (\d+) requests?", line)
+                if count:
+                    window["requests"] = int(count.group(1))
+                current["windows"].append(window)
+                break
+    return usage
+
+
+def bar(pct, width=BAR_WIDTH):
+    """Horizontal bar for a percentage, with a guard for >100%."""
+    filled = 0
+    if pct is not None:
+        filled = max(0, min(width, round(pct / 100 * width)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def fmt_count(n):
+    if n is None:
+        return "?"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return f"{n}"
+
+
+def render(usage):
+    lines = []
+    if usage.get("user"):
+        lines.append(f"Credit usage for {usage['user']}")
+        lines.append("")
+    for ns in usage.get("namespaces", []):
+        header = f"[{ns['namespace']}]"
+        detail = []
+        if ns.get("total") is not None:
+            detail.append(f"{ns['total']:.2f} credits total")
+        if ns.get("records") is not None:
+            detail.append(f"{ns['records']} records")
+        if detail:
+            header += "  (" + ", ".join(detail) + ")"
+        lines.append(header)
+
+        tokens = []
+        for k, label in (
+            ("input_tokens", "in"),
+            ("cached_tokens", "cached"),
+            ("output_tokens", "out"),
+        ):
+            if ns.get(k) is not None:
+                tokens.append(f"{fmt_count(ns[k])} {label}")
+        if tokens:
+            lines.append("  tokens: " + ", ".join(tokens))
+
+        # Horizontal bars for the budgeted windows (session, week).
+        for w in ns.get("windows", []):
+            if "budget" not in w:
+                continue  # all-time has no budget -> no bar
+            suffix = f" — resets in {w['resets']}" if w.get("resets") else ""
+            lines.append(
+                f"  {w['label']:<14} {bar(w.get('pct'))}  "
+                f"{w['used']:.2f} / {w['budget']:.0f} credits "
+                f"({w.get('pct', 0):.1f}%){suffix}"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="scrp-chat-usage",
+        description="Show your SCRP Chat credit usage (via the help model).",
+    )
+    parser.add_argument(
+        "--raw", action="store_true", help="also print the model's verbatim reply"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="print parsed usage as JSON"
+    )
+    args = parser.parse_args()
+
+    base_url, api_key = load_config()
+    print("Querying your SCRP Chat usage (help model + credit tool)...",
+          file=sys.stderr)
+    text = fetch_usage_text(base_url, api_key)
+    usage = parse_usage(text)
+
+    if not usage["namespaces"]:
+        # No recognizable report — show what the model said.
+        print(text.strip())
+        return
+
+    if args.json:
+        print(json.dumps(usage, indent=2))
+        return
+    print(render(usage))
+    if args.raw:
+        print("\n--- verbatim reply ---")
+        print(text.strip())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        sys.exit(130)

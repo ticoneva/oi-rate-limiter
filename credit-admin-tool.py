@@ -2,7 +2,7 @@
 title: Credit Usage Admin Tool
 author: Vinci Chow
 author_url: https://github.com/ticoneva
-version: 0.8.1
+version: 0.8.2
 license: MIT
 
 Admin-only companion to the Rate and Credit Limit Filter. Queries a user's
@@ -65,7 +65,7 @@ class Tools:
             description="Weekly window to report against; must match the filter's valve for exact percentages.",
         )
         credits_per_session: Optional[int] = Field(
-            default=2000,
+            default=10000,
             description=(
                 "Session-window credit budget to report usage against. Must "
                 "match the filter's valve of the same name for exact "
@@ -73,7 +73,7 @@ class Tools:
             ),
         )
         sliding_window_credits: Optional[int] = Field(
-            default=10000,
+            default=50000,
             description=(
                 "Weekly-window credit budget to report usage against. Must "
                 "match the filter's valve of the same name for exact "

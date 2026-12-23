@@ -5,39 +5,43 @@ a per-user concurrency limit and credit budgets (weighted token limits).
 
 ## How many credits does my usage cost?
 
-With the default (z.ai GLM Coding Plan Lite) weights, every **10,000 tokens** consumed costs:
+Pricing is per-model (`model_pricing` valve). With the default table, every
+**10,000 tokens** consumed costs:
 
-| What | Credits |
-|---|---|
-| Input the model reads for the **first time** | **6.9** |
-| Input served from **cache** (prefix cache / LMCache hits) | **1.7** |
-| Output the model **writes** — *including thinking* | **24** |
+| Model | Fresh input | Cached input | Output |
+|---|---|---|---|
+| `default`, `scrp-assistant`, `mistral-5-flash*` | **3** | **0.3** | **12** |
+| `zai-org/GLM-5.3`, `glm-5.3-1`, `glm-5.3-2` | **6.9** | **0.69** | **24** |
+| `scrp-assistant-flash`, `vision`, `Qwen/Qwen4-35B-A3B`, `qwen4-35b-*` | **1** | **0.1** | **4** |
 
-Equivalently, one credit buys ~1,450 fresh input tokens, ~5,900 cached
+(Cached input = prefix-cache / LMCache hits. Output includes thinking.)
+
+For GLM-5.3, one credit buys ~1,450 fresh input tokens, ~14,500 cached
 input tokens, or ~420 output tokens.
 
 Rules of thumb:
 
-1. **Output costs 3.5× input, thinking included.** A long reasoning trace
-   before a short answer can cost more than the question's context.
+1. **Output costs 4× fresh input, thinking included.** A long reasoning
+   trace before a short answer can cost more than the question's context.
 2. **Continuing a conversation is much cheaper than starting one** —
-   repeated history hits cache (1.7 vs 6.9 per 10K tokens).
-3. **Budgets in plain terms**: the 2,000-credit session is ~830K output
-   tokens or ~2.9M fresh input tokens; the 10,000-credit week is ~4.2M
-   output or ~14.5M fresh input tokens.
+   repeated history hits cache (0.69 vs 6.9 per 10K tokens on GLM-5.3).
+3. **Budgets in plain terms** (defaults: 10,000 credits per 5-hour
+   session, 50,000 per week): the session is ~4.2M output tokens or
+   ~14.5M fresh input tokens on GLM-5.3 — and ~5× that on the 1-credit
+   models.
 
-Typical coding scenarios:
+Typical coding scenarios (GLM-5.3):
 
 | Scenario | ~Credits |
 |---|---|
 | Quick chat question (few hundred tokens) | ~0.1–0.3 (fractional, accumulates) |
-| One coding exchange in a warm session (10K cached context + 800 output) | 3–4 |
+| One coding exchange in a warm session (10K cached context + 800 output) | ~2.6 |
 | Fresh 100K-token context (new repo, first read) | ~70 |
 | Heavy agentic hour (~150 calls × 8 credits) | ~1,200 |
 
-So the session budget supports roughly 1.5–2 hours of full-speed agentic
-coding per 5-hour window, and the weekly budget 8–9 hours of it — before
-cache hits, which in practice stretch it considerably.
+So the default session budget covers a full 5-hour window of heavy agentic
+coding on GLM-5.3 (~8 hours' worth), and the weekly budget ~40 hours of
+it — before cache hits, which in practice stretch it considerably.
 
 ## Why Redis?
 
@@ -55,14 +59,16 @@ providers actually limit request traffic.
 finishes, its token usage is charged as:
 
 ```
-credits = input_weight       × (prompt_tokens - cached_tokens)   (uncached prefill)
-        + cached_input_weight × cached_tokens                    (prefix-cache / LMCache hits)
-        + output_weight       × completion_tokens                (decode)
+credits = input price    × (prompt_tokens - cached_tokens)   (uncached prefill)
+        + cached price   × cached_tokens                    (prefix-cache / LMCache hits)
+        + output price   × completion_tokens                (decode)
 ```
 
-This mirrors how prefill and decode are priced differently in practice, and
-lets cache hits be discounted. Set all weights to `1.0` (the default) and the
-budget is a plain total-token limit.
+Prices are per-model, configured in the `model_pricing` valve as CSV lines
+`model, input, cached_input, output` (per-token credit costs). This mirrors
+how prefill and decode are priced differently in practice, and lets cache
+hits be discounted. Price every token class at `1.0` and the budget is a
+plain total-token limit.
 
 When a budget is exceeded, the rejection message names the tripped window and
 quotes the time the limit will lift. Waits under a day are quoted as a time
@@ -101,7 +107,7 @@ prompt that costs 0.141 credits records 0.141, so many small requests
 accumulate exactly instead of each rounding away to zero. Rounding happens
 only at display time, and the budget comparison uses the exact sum.
 
-Because credits are charged with each filter instance's own weights **at write
+Because credits are charged with each request's model prices **at write
 time**, models with different pricing can share one budget via the same
 `rate_limiter_id` — a budget of 1,000,000 credits means 1M *base-model
 equivalent* tokens, not 1M raw tokens across mixed models.
@@ -187,11 +193,22 @@ set an output reserve to cover it directly.
 
 ### Usage status display
 
-With `show_usage_status` enabled, each request emits a status event the web UI
-shows above the reply:
+With `show_usage_status` enabled (the default), each request emits a status
+event the web UI shows above the reply:
 
 ```
 Credits: 340/2.0K session (17%) - 4210/10K week (42%)
+```
+
+The `status_detail` valve picks the format: `credits` (usage only, the
+default) or `credits-model`, which ends the line with the model that priced
+the usage — the model's own id when it has a row in `model_pricing`
+(exact or glob), else the row that actually charged it (`default`, or
+`unpriced (free)` when nothing matched). Useful when several models share
+one budget:
+
+```
+Credits: 340/2.0K session (17%) - 4210/10K week (42%) [glm-5.3-1]
 ```
 
 The line shows committed credits plus live holds for each configured window
@@ -217,9 +234,9 @@ shadow the filter-wide valve:
 
 | Unit | Example | Use |
 |---|---|---|
-| `credits` (default) | `0.14/2000 session` | Whole credits; two decimals below 100 so light usage is still visible |
-| `milli-credits` | `141 mC/2M mC session` | Thousandths — a single short prompt's effect is visible; for debugging |
-| `raw` | `0.141/2000 session` | The unrounded fractional value |
+| `credits` (default) | `0.14/10K session` | Whole credits; two decimals below 100 so light usage is still visible |
+| `milli-credits` | `141 mC/10M mC session` | Thousandths — a single short prompt's effect is visible; for debugging |
+| `raw` | `0.141/10000 session` | The unrounded fractional value |
 
 To discount cache hits, vLLM must be started with
 `--enable-prompt-tokens-details` so usage includes
@@ -236,35 +253,49 @@ the same field).
 | `max_concurrent_requests` | 10 | Max simultaneous in-flight requests per user (None disables) |
 | `in_flight_ttl_minutes` | 5 | Silence window after which an unresponsive in-flight slot is released |
 | `credits_per_minute` | (disabled) | Credit budget per minute per user |
-| `credits_per_session` | 2000 | Credit budget per session window — z.ai GLM Coding Plan Lite 5-hour allowance |
+| `credits_per_session` | 10000 | Credit budget per session window (5 hours) |
 | `session_window_minutes` | 300 | Session credit window duration in minutes |
-| `sliding_window_credits` | 10000 | Credit budget per credit window — z.ai Lite weekly allowance |
+| `sliding_window_credits` | 50000 | Credit budget per credit window (weekly) |
 | `credit_window_minutes` | 10080 | Credit sliding window duration in minutes (7 days) |
 | `user_credit_overrides` | (empty) | Per-user CSV overrides, one line per user: `user, session, week, minute` (`user` = ID, email, or name; blank field keeps default, e.g. `alice@example.com,,60000`; `none`/`unlimited` disables a window; `#` comments allowed) |
 | `window_mode` | fixed-anchor | Weekly-window semantics: `fixed-anchor` (budget resets fully every 7 days, period anchored to the user's first request — z.ai/OpenAI subscription style) or `sliding` (budget counts credits spent in the trailing 7 days) |
-| `input_weight` | 0.00069 | Credit cost of one uncached prefill token (z.ai GLM-5.3 input multiplier ÷ 10,000) |
-| `cached_input_weight` | 0.00017 | Credit cost of one cache-hit prefill token (z.ai GLM-5.3 cached multiplier ÷ 10,000) |
-| `output_weight` | 0.0024 | Credit cost of one decode token (z.ai GLM-5.3 output multiplier ÷ 10,000) |
+| `model_pricing` | (see below) | Per-model credit pricing, one CSV line per model: `model, input, cached_input, output` (per-token costs). `model` is the Open WebUI model id; globs like `gpt-4*` match several models; the `default` row prices any unmatched model (no row at all → free). Last matching row wins; `#` comments allowed |
 | `inject_usage_stream_options` | True | Inject `stream_options.include_usage` into streaming requests |
 | `estimate_nonstreaming_tokens` | True | Charge an input estimate for non-streaming API calls |
 | `chars_per_token` | 3.0 | Characters per token for the non-streaming estimate (use ~1.5–2 for CJK-heavy traffic) |
-| `cap_max_tokens_to_budget` | False | Clamp `max_tokens` to the remaining budget ÷ `output_weight` |
+| `cap_max_tokens_to_budget` | False | Clamp `max_tokens` to the remaining budget ÷ the model's output price |
 | `hold_credits_at_inlet` | True | Reserve estimated credits at admission so simultaneous requests block at the door |
 | `hold_output_reserve_tokens` | 0 | Decode tokens reserved per hold, on top of the input estimate |
 | `hold_ttl_minutes` | 15 | Lifespan of a hold whose request never reports usage |
-| `show_usage_status` | False | Emit a status line at request time showing credit consumption per session/window |
+| `show_usage_status` | True | Emit a status line at request time showing credit consumption per session/window |
+| `status_detail` | credits | Status-line format: `credits` (usage only) or `credits-model` (usage + `[pricing model]` suffix — the model's id if it has a pricing row, else the row that charged it) |
 | `status_unit` | credits | Display unit in the status line: credits, milli-credits (thousandths), or raw |
 | `status_interval_seconds` | 5 | Minimum interval between live status updates during streaming |
 | `enabled_for_admins` | True | Whether admins are also rate-limited |
 | `redis_url` | `redis://redis-valkey:6379/0` | Redis connection URL |
 | `rate_limiter_id` | (empty) | Namespace for this limiter; leave empty to use the model ID, or set the same ID on multiple instances to share a combined budget |
 
-Deploying the filter with default valves enforces z.ai's GLM Coding Plan
-**Lite** allowances (2,000 credits per 5 hours, 10,000 per week, GLM-5.3
-multipliers) — one credit unit equals one z.ai credit. For the Pro plan
-($80/mo), set `credits_per_session: 12000` and `sliding_window_credits:
-60000`; for Lite's weights on GLM-5.3-Flash, set the multipliers to
-2.3/0.56/8 (÷10,000).
+The default `model_pricing` table (prices ÷ 10,000 to per-token costs —
+z.ai GLM-5.3 keeps z.ai's coding-plan multipliers for comparability):
+
+```
+default, 0.0003, 0.00003, 0.0012
+scrp-assistant, 0.0003, 0.00003, 0.0012
+mistral-5-flash, 0.0003, 0.00003, 0.0012
+mistral-5-flash-1, 0.0003, 0.00003, 0.0012
+mistral-5-flash-2, 0.0003, 0.00003, 0.0012
+zai-org/GLM-5.3, 0.00069, 0.000069, 0.0024
+glm-5.3-1, 0.00069, 0.000069, 0.0024
+glm-5.3-2, 0.00069, 0.000069, 0.0024
+scrp-assistant-flash, 0.0001, 0.00001, 0.0004
+vision, 0.0001, 0.00001, 0.0004
+Qwen/Qwen4-35B-A3B, 0.0001, 0.00001, 0.0004
+qwen4-35b-1, 0.0001, 0.00001, 0.0004
+qwen4-35b-2, 0.0001, 0.00001, 0.0004
+```
+
+One filter instance prices any number of models this way — no need for a
+per-model filter just to give each model its own multipliers.
 
 ## Redis layout
 
@@ -288,9 +319,9 @@ multipliers) — one credit unit equals one z.ai credit. For the Pro plan
   from a bare API turn to the credit record holding its inlet-time estimate,
   so the outlet can replace the estimate with exact usage
 
-The namespace is `rate_limiter_id` when set, else the model ID. Credit weights
-are baked into records at write time (per instance), so retuning a weight
-affects future usage only.
+The namespace is `rate_limiter_id` when set, else the model ID. Credit prices
+are baked into records at write time (per model, per instance), so retuning
+`model_pricing` affects future usage only.
 
 ## Installation
 
@@ -306,7 +337,8 @@ pip install redis
 3. Set `redis_url` to match your Redis/Valkey instance.
 
 4. Optional, for cache-hit discounts: restart vLLM with
-   `--enable-prompt-tokens-details` and set `cached_input_weight` below 1.0.
+   `--enable-prompt-tokens-details` and set the models' `cached_input` prices
+   in `model_pricing` below their input prices.
 
 ## Admin tool
 
